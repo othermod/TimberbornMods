@@ -1,0 +1,8 @@
+{
+  "TemplateCollectionSpec": {
+    "CollectionId": "Buildings.Stardrifters",
+    "Blueprints": [
+      "Buildings/Water/DeepWell/DeepWell.Stardrifters.blueprint"
+    ]
+  }
+}
