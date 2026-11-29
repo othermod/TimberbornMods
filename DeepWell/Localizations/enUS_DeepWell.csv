@@ -1,0 +1,7 @@
+ID,Text,Comment
+Building.DeepWell.DisplayName,Deep Well,
+Building.DeepWell.Description,Blows a shaft down to the lowest layer of the map and draws drinking water up from it.,
+Building.DeepWell.FlavorDescription,"""Dig till you hit the bottom. Then stop,"" said Ol' Kazko.",
+Well.Status.ShaftTooShort,The shaft under the well does not reach the lowest layer.,
+Well.Placement.ShaftTooShort,The shaft cannot reach the lowest layer here.,
+Well.Placement.GroundCollapses,The terrain here would collapse and destroy the well when it digs.,
