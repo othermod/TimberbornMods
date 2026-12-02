@@ -14,10 +14,13 @@ ring stack, the pair's other silhouette.
 """
 
 from pathlib import Path
+import sys
 
 from PIL import Image, ImageDraw
 
 MOD_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import iconkit  # noqa: E402
 OUT = MOD_ROOT / "Buildings" / "Paths" / "Ring" / "RingIcon.png"
 
 GOLD = (182, 157, 105, 255)      # measured vanilla line-art gold
@@ -26,8 +29,7 @@ SIZE = 112 * SS
 
 
 def main() -> None:
-    img = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
+    img, d = iconkit.canvas(SS)
 
     # the ring stack: (cy, rx, ry, inner scale), bands overlapping 3px
     cx = 56 * SS
@@ -56,12 +58,7 @@ def main() -> None:
                    fill=0)
         img.paste((0, 0, 0, 0), (0, 0), seam)
 
-    img = img.resize((112, 112), Image.LANCZOS)
-    img.save(OUT)
-    a = img.getchannel("A").histogram()
-    n = 112 * 112
-    print(f"wrote {OUT}  transparent {sum(a[:16]) / n:.1%}  "
-          f"opaque {sum(a[240:]) / n:.1%}")
+    iconkit.save(img, OUT, SS)
 
 
 if __name__ == "__main__":

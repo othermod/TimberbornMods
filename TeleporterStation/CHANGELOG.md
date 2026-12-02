@@ -6,6 +6,49 @@ what changed: new capabilities, behavior that differs from the previous
 version, and fixes for bugs players could see. Costs are quoted from
 the blueprints and verified at each release.
 
+## 0.6.0
+
+New models and crossing animations for both stations, plus cleaner
+instant crossings and travel bug fixes.
+
+### New
+
+- Wormhole crossings now send concentric water ripples across both the
+  entry and exit stations.
+
+### Changed
+
+- Rebuilt the Wormhole Station model for both factions as a chamfered
+  metal ring with seven amber chevrons on a beveled masonry plinth with
+  stepped cradle piers, an entrance ramp, and timber handrails (mossy
+  sandstone and warm timber for the Folktails; dark slate stone and
+  forged metalwork for the Iron Teeth).
+- Replaced the spinning spiral arms on the Wormhole Station's idle event
+  horizon with a calmer, shimmering liquid surface.
+- Rebuilt the Ring Station model for both factions as a beveled stone
+  ring around an embossed metal disc with glowing inlays and a recessed
+  ring trench.
+- Ring Station crossings now raise five forged metal transport rings
+  with glowing inner bands out of both platforms in the district's color.
+- Crossings now split cleanly at each station plate so walkers step onto
+  the entry plate and snap directly to the exit plate without visible
+  gliding, smoothing drift, final-corner freezes, or missed crossings on
+  stairs-adjacent or reversed paths.
+
+### Fixed
+
+- Some teleporter trips ended as a slow walk through the air instead of
+  an instant jump, and those crossings were never billed. Stripped legs
+  are now recognized at path start, restored to an instant jump, and
+  billed normally.
+- Demolishing a Wormhole or Ring Station now removes its links from the
+  map's pathfinding the moment it goes. Before, lingering links let
+  walkers fly unbilled to demolished spots, reach construction sites
+  with no road, or strand cut off from their district.
+- Demolishing a paired Remote Ring Station before it finishes
+  construction no longer throws an error or leaves stale pairing state
+  behind.
+
 ## 0.5.1
 
 The Wormhole Station takes a single tile now, and a path platform can

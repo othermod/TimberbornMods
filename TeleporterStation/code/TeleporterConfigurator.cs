@@ -5,7 +5,6 @@ using Timberborn.Characters;
 using Timberborn.Emptying;
 using Timberborn.EntityPanelSystem;
 using Timberborn.InventorySystem;
-using Timberborn.Navigation;
 using Timberborn.TemplateInstantiation;
 using Timberborn.Workshops;
 
@@ -41,8 +40,6 @@ public class TeleporterConfigurator : Configurator
         // the mod's placement rules join the game's own pipeline: DESIGN.md#one-network, DESIGN.md#ring-pairs
         MultiBind<IBlockObjectValidator>().To<TeleporterPlacementValidator>().AsSingleton();
         MultiBind<IBlockObjectValidator>().To<RingPlacementValidator>().AsSingleton();
-        // the instant flight rewriter joins the game's path pipeline: DESIGN.md#travel-every-crossing-is-an-instant-jump
-        MultiBind<IPathTransformer>().To<TeleporterFlightTransformer>().AsSingleton();
         MultiBind<TemplateModule>().ToProvider<TemplateModuleProvider>().AsSingleton();
         MultiBind<EntityPanelModule>().ToProvider<EntityPanelModuleProvider>().AsSingleton();
     }

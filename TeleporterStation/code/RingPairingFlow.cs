@@ -112,6 +112,16 @@ public class RingPairingFlow : ILoadableSingleton
                          $"range, or same role); ring {ring.Coordinates} stays partnerless");
     }
 
+    // the armed anchor can be demolished before its remote lands: DESIGN.md#ring-pairs
+    [OnEvent]
+    public void OnEntityDeleted(EntityDeletedEvent evt)
+    {
+        if (_state.Anchor != null && evt.Entity.GetComponent<RingNode>() == _state.Anchor)
+        {
+            _state.Anchor = null;
+        }
+    }
+
     // only our remote tool's exit abandons the arm; the menu tool's exit is our own switching
     [OnEvent]
     public void OnToolExited(ToolExitedEvent evt)

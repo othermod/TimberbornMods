@@ -17,13 +17,14 @@ namespace TeleporterStation;
 
 // design: DESIGN.md#lifecycle-and-persistence
 public class TeleporterNode : BaseComponent, IAwakableComponent, IFinishedStateListener,
-    IFinishedPausable, IPersistentEntity, IPreviewServiceMember
+    IFinishedPausable, IPersistentEntity, IPreviewServiceMember, IUpdatableComponent,
+    IDeletableEntity
 {
     private const string HorizonNodeName = "Horizon";
-    private const string ArmsNodeName = "Arms";
+    private const string ShimmerANodeName = "ShimmerA";
+    private const string ShimmerBNodeName = "ShimmerB";
+    private const string SplashNodeName = "Splash";
     private const string HorizonAnimation = "Spin";
-    // hidden helper node, a leftover of the retired ride visual: DESIGN.md#horizon-visuals
-    private const string OrbNodeName = "Orb";
     // the single source for the extract good's id: DESIGN.md#charges-and-the-charge-store
     internal const string ExtractGoodId = "Extract";
 
@@ -41,21 +42,34 @@ public class TeleporterNode : BaseComponent, IAwakableComponent, IFinishedStateL
     private Inventory _chargeStore;
     private int _crossingsSinceCharge;
     private GameObject _horizon;
-    private GameObject _arms;
-    private GameObject _orb;
+    private GameObject _shimmerA;
+    private GameObject _shimmerB;
+    private GameObject _splashTemplate;
+    private GameObject _splash;
+    private Transform[] _splashWaves;
+    private float _splashSeconds;
     private TimbermeshAnimator _animator;
     private Material _voidMaterial;
-    private Material _armMaterial;
+    private Material _shimmerMaterial;
+    private Material _splashMaterial;
     private bool _paired;
     private bool _charged;
     private bool _visualsResolved;
     // designated refill source: DESIGN.md#wormhole-siphon
     private bool _extractSource;
 
-    // near-white texel divided out so tints land pure; shared with the orb tint: DESIGN.md#horizon-visuals
+    // near-white texel divided out so tints land pure: DESIGN.md#horizon-visuals
     internal static readonly Vector3 HorizonTexel = new(0.757f, 0.706f, 0.663f);
-    private const float VoidBrightness = 0.22f;
+    private const float VoidBrightness = 0.44f;
+    private const float VoidEmission = 0.22f;
+    private const float ShimmerBrightness = 0.66f;
+    private const float ShimmerEmission = 0.34f;
+    private const float SplashSeconds = 0.85f;
+    // calibrated watery emission so crest-and-trough vertex shading stays crisp instead of blowing out to flat white
+    private const float SplashBrightness = 0.82f;
+    private const float SplashEmission = 0.58f;
     private static readonly int ColorProperty = Shader.PropertyToID("_Color");
+    private static readonly int EmissionColorProperty = Shader.PropertyToID("_EmissionColor");
 
     public TeleporterNode(TeleporterNetwork network)
     {
@@ -91,29 +105,29 @@ public class TeleporterNode : BaseComponent, IAwakableComponent, IFinishedStateL
         // resolve by component name: DESIGN.md#charges-and-the-charge-store
         _chargeStore = GetComponentsAllocating<Inventory>()
             .FirstOrDefault(s => s.ComponentName == TeleporterChargeStoreInitializer.StoreComponentName);
-        // the model ships with every node active: DESIGN.md#horizon-visuals
-        HideCloneSources();
+        HideSplashTemplate();
     }
 
-    private void HideCloneSources()
+    private void HideSplashTemplate()
     {
-        _orb = HiddenCloneSource(OrbNodeName, _orb);
+        if (_splashTemplate == null)
+        {
+            _splashTemplate = FindModelChild(SplashNodeName);
+        }
+        if (_splashTemplate != null)
+        {
+            _splashTemplate.SetActive(false);
+        }
     }
 
     // the game dispatches these every placement pass, before any preview Show: DESIGN.md#ring-pairs
-    public void AddToPreviewService() => ZiplinePreviewVeil.Silence(_blockObject);
+    public void AddToPreviewService()
+    {
+        ZiplinePreviewVeil.Silence(_blockObject);
+        HideSplashTemplate();
+    }
 
     public void RemoveFromPreviewService() => ZiplinePreviewVeil.Silence(_blockObject);
-
-    private GameObject HiddenCloneSource(string name, GameObject current)
-    {
-        var node = current != null ? current : FindModelChild(name);
-        if (node != null)
-        {
-            node.SetActive(false);
-        }
-        return node;
-    }
 
     public void OnEnterFinishedState()
     {
@@ -150,10 +164,128 @@ public class TeleporterNode : BaseComponent, IAwakableComponent, IFinishedStateL
         _network.NetworkLivenessChanged -= OnNetworkLivenessChanged;
         _network.Unregister(Coordinates);
         _horizon = null;
-        _arms = null;
-        _orb = null;
+        _shimmerA = null;
+        _shimmerB = null;
+        _splashTemplate = null;
         _animator = null;
         _visualsResolved = false;
+        DestroySplash();
+    }
+
+    // teardown seam: DESIGN.md#lifecycle-and-persistence
+    public void DeleteEntity()
+    {
+        DestroySplash();
+    }
+
+    // early-out while no crossing ripple is live: DESIGN.md#horizon-visuals
+    public void Update()
+    {
+        if (_splash == null || Time.deltaTime <= 0f)
+        {
+            return;
+        }
+        _splashSeconds += Time.deltaTime;
+        var progress = _splashSeconds / SplashSeconds;
+        if (progress >= 1f)
+        {
+            DestroySplash();
+            return;
+        }
+        AnimateSplash(progress);
+    }
+
+    // concentric 3D water-ripple wave train on entry and exit gates when a character crosses: DESIGN.md#horizon-visuals
+    internal void PlayCrossingSplash()
+    {
+        DestroySplash();
+        if (_splashTemplate == null || !_visualsResolved || !_horizon.activeSelf)
+        {
+            return;
+        }
+        _splashSeconds = 0f;
+        _splash = UnityEngine.Object.Instantiate(_splashTemplate, _splashTemplate.transform.parent);
+        _splash.transform.localPosition = _splashTemplate.transform.localPosition;
+        _splash.transform.localRotation = _splashTemplate.transform.localRotation;
+        _splash.transform.localScale = Vector3.one;
+        _splash.SetActive(true);
+        var root = _splash.transform;
+        _splashWaves = new Transform[root.childCount];
+        for (var i = 0; i < root.childCount; i++)
+        {
+            _splashWaves[i] = root.GetChild(i);
+        }
+        TintSplash();
+        AnimateSplash(0f);
+    }
+
+    private void TintSplash()
+    {
+        var renderers = _splash.GetComponentsInChildren<MeshRenderer>(true);
+        if (renderers.Length == 0 || renderers[0].sharedMaterials.Length == 0)
+        {
+            return;
+        }
+        var baseColor = Color.Lerp(HorizonColor, Color.white, 0.24f) * SplashBrightness;
+        var tinted = new Color(baseColor.r / HorizonTexel.x, baseColor.g / HorizonTexel.y,
+                               baseColor.b / HorizonTexel.z, 1f);
+        _splashMaterial = new Material(renderers[0].sharedMaterials[0]);
+        _splashMaterial.SetColor(ColorProperty, tinted);
+        _splashMaterial.SetColor(EmissionColorProperty, HorizonColor * SplashEmission);
+        foreach (var renderer in renderers)
+        {
+            var materials = (Material[])renderer.sharedMaterials.Clone();
+            for (var i = 0; i < materials.Length; i++)
+            {
+                materials[i] = _splashMaterial;
+            }
+            renderer.sharedMaterials = materials;
+        }
+    }
+
+    private void AnimateSplash(float progress)
+    {
+        if (_splashWaves == null)
+        {
+            return;
+        }
+        for (var i = 0; i < _splashWaves.Length; i++)
+        {
+            var start = i * 0.12f;
+            var span = 0.64f;
+            var u = (progress - start) / span;
+            var active = u > 0f && u < 1f;
+            var waveObj = _splashWaves[i].gameObject;
+            if (waveObj.activeSelf != active)
+            {
+                waveObj.SetActive(active);
+            }
+            if (active)
+            {
+                // decelerating circular water-wave expansion with natural rim damping
+                var spread = 1f - Mathf.Pow(1f - u, 1.55f);
+                var xy = Mathf.Lerp(0.10f, 0.98f, spread);
+                var env = Mathf.Pow(Mathf.Sin(Mathf.PI * u), 0.75f) * (1f - 0.30f * u);
+                var damp = 1f - i * 0.14f;
+                var z = Mathf.Lerp(0.10f, 1.35f * damp, env);
+                _splashWaves[i].localScale = new Vector3(xy, xy, z);
+            }
+        }
+    }
+
+    private void DestroySplash()
+    {
+        if (_splash != null)
+        {
+            UnityEngine.Object.Destroy(_splash);
+            _splash = null;
+            _splashWaves = null;
+        }
+        if (_splashMaterial != null)
+        {
+            UnityEngine.Object.Destroy(_splashMaterial);
+            _splashMaterial = null;
+        }
     }
 
     private bool HasStock()
@@ -281,10 +413,11 @@ public class TeleporterNode : BaseComponent, IAwakableComponent, IFinishedStateL
         for (var frame = 0; frame < 60; frame++)
         {
             _horizon = FindModelChild(HorizonNodeName);
-            _arms = FindModelChild(ArmsNodeName);
-            HideCloneSources();
+            _shimmerA = FindModelChild(ShimmerANodeName);
+            _shimmerB = FindModelChild(ShimmerBNodeName);
+            HideSplashTemplate();
             _animator = GetComponentInChildren<TimbermeshAnimator>(true);
-            if (_horizon != null && _arms != null && _animator != null && _animator.HasAnimation(HorizonAnimation))
+            if (_horizon != null && _shimmerA != null && _animator != null && _animator.HasAnimation(HorizonAnimation))
             {
                 _visualsResolved = true;
                 ApplyPaired();
@@ -293,8 +426,8 @@ public class TeleporterNode : BaseComponent, IAwakableComponent, IFinishedStateL
             yield return null;
         }
         Debug.LogWarning($"[TeleporterStation] {Coordinates} visual lookup gave up: " +
-                         $"horizon={_horizon != null} arms={_arms != null} " +
-                         $"animator={_animator != null} spin={( _animator != null && _animator.HasAnimation(HorizonAnimation))}");
+                         $"horizon={_horizon != null} shimmerA={_shimmerA != null} " +
+                         $"animator={_animator != null} spin={(_animator != null && _animator.HasAnimation(HorizonAnimation))}");
     }
 
     private void OnNetworkLivenessChanged()
@@ -328,18 +461,29 @@ public class TeleporterNode : BaseComponent, IAwakableComponent, IFinishedStateL
         // glow only while charged, unpaused, in a live network: DESIGN.md#pause
         var active = _paired && _charged && !IsPaused && _network.IsNetworkLive();
         _horizon.SetActive(active);
-        _arms.SetActive(active);
+        _shimmerA.SetActive(active);
+        if (_shimmerB != null)
+        {
+            _shimmerB.SetActive(active);
+        }
         _animator.Enabled = active;
         if (!active)
         {
+            DestroySplash();
             return;
         }
         _animator.Play(HorizonAnimation);
         var districtColor = DistrictColor(_pairedCenterId);
         var voidColor = districtColor * VoidBrightness;
         voidColor.a = 1f;
-        Tint(_horizon, ref _voidMaterial, voidColor);
-        Tint(_arms, ref _armMaterial, districtColor);
+        var shimmerColor = Color.Lerp(districtColor, Color.white, 0.14f) * ShimmerBrightness;
+        shimmerColor.a = 1f;
+        Tint(_horizon, ref _voidMaterial, voidColor, districtColor * VoidEmission);
+        Tint(_shimmerA, ref _shimmerMaterial, shimmerColor, districtColor * ShimmerEmission);
+        if (_shimmerB != null)
+        {
+            ApplyMaterial(_shimmerB, _shimmerMaterial);
+        }
     }
 
     // deterministic per-district hue: DESIGN.md#horizon-visuals
@@ -356,7 +500,7 @@ public class TeleporterNode : BaseComponent, IAwakableComponent, IFinishedStateL
     }
 
     // fresh clone per tint: DESIGN.md#horizon-visuals
-    private void Tint(GameObject node, ref Material cached, Color color)
+    private void Tint(GameObject node, ref Material cached, Color color, Color emission)
     {
         var renderer = node.GetComponent<MeshRenderer>();
         var shared = renderer.sharedMaterials;
@@ -365,16 +509,23 @@ public class TeleporterNode : BaseComponent, IAwakableComponent, IFinishedStateL
         var tinted = new Color(color.r / HorizonTexel.x, color.g / HorizonTexel.y,
                                color.b / HorizonTexel.z, 1f);
         cached.SetColor(ColorProperty, tinted);
-        var materials = (Material[])shared.Clone();
-        for (var i = 0; i < materials.Length; i++)
-        {
-            materials[i] = cached;
-        }
-        renderer.sharedMaterials = materials;
+        cached.SetColor(EmissionColorProperty, emission);
+        ApplyMaterial(node, cached);
         if (previous != null)
         {
             UnityEngine.Object.Destroy(previous);
         }
+    }
+
+    private static void ApplyMaterial(GameObject node, Material material)
+    {
+        var renderer = node.GetComponent<MeshRenderer>();
+        var materials = (Material[])renderer.sharedMaterials.Clone();
+        for (var i = 0; i < materials.Length; i++)
+        {
+            materials[i] = material;
+        }
+        renderer.sharedMaterials = materials;
     }
 
     private GameObject FindModelChild(string name)

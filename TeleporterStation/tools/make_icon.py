@@ -13,11 +13,14 @@ Drawn at 4x supersampling and downscaled for vanilla-matching anti-aliasing.
 """
 
 import math
+import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
 MOD_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import iconkit  # noqa: E402
 OUT = MOD_ROOT / "Buildings" / "Paths" / "Teleporter" / "TeleporterIcon.png"
 
 GOLD = (182, 157, 105, 255)      # measured vanilla line-art gold
@@ -26,8 +29,7 @@ SIZE = 112 * SS
 
 
 def main() -> None:
-    img = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
+    img, d = iconkit.canvas(SS)
     cx = cy = SIZE / 2
 
     r_out, r_in = 34 * SS, 28.5 * SS   # ring band
@@ -45,12 +47,7 @@ def main() -> None:
         r = (6.4 if k == 0 else 5.4) * SS
         d.ellipse([sx - r, sy - r, sx + r, sy + r], fill=GOLD)
 
-    img = img.resize((112, 112), Image.LANCZOS)
-    img.save(OUT)
-    a = img.getchannel("A").histogram()
-    n = 112 * 112
-    print(f"wrote {OUT}  transparent {sum(a[:16]) / n:.1%}  "
-          f"opaque {sum(a[240:]) / n:.1%}")
+    iconkit.save(img, OUT, SS)
 
 
 if __name__ == "__main__":

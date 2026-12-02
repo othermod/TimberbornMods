@@ -1,1091 +1,1600 @@
 #!/usr/bin/env python3
-"""Generates the TeleporterStation teleporter models as loose .timbermesh files.
+"""Generates the TeleporterStation Stargate and Ring Platform .timbermesh models.
 
-Timberborn's Timbermesh format (decompiled from Timberborn.Timbermesh[DTO].dll, 1.1.2.7):
-  zlib stream (0x78 0x9C) -> protobuf `Model`
-    Model { int32 version=1; string name=2; repeated Node nodes=3; }
-    Node  { int32 parent=1; string name=2; Vector3Float position=3; QuaternionFloat rotation=4;
-            Vector3Float scale=5; int32 vertexCount=6; repeated VertexProperty vertexProperties=7;
-            repeated Mesh meshes=8; repeated VertexAnimation vertexAnimations=9;
-            repeated NodeAnimation nodeAnimations=10; }
-  There is no per-node visibility flag anywhere in the format, and
-  TimbermeshImporter creates every node GameObject active (its name is the
-  node name), so hidden helpers like the Orb must be deactivated by mod code.
-    VertexProperty { string name=1; ScalarType scalarType=2; int32 dimension=3; bytes data=4; }
-    Mesh { repeated int32 indices=1 (packed); string material=2; }
-  Vertex properties consumed by StaticMeshBuilder by name: "position"(float3), "normal"(float3),
-  "uv0"(float2), "color"(float4). Mesh.Material is resolved by MaterialRepository against the
-  Unity material's .name: only materials from the Common + active faction MaterialCollection
-  are available. Loose files live at the mod root; the asset key is the file name minus
-  .timbermesh (lowercased), referenced from TimbermeshSpec.Model.
+Run from the mod root:
 
-Look strategy: the faction atlas textures (PaintedMetal.*, BaseWood.*, Details.*) are
-addressed by authored UVs, so every part maps UVs into a hand-picked clean region:
-ring = one corrugation band of the faction painted metal wrapping the tube,
-chevrons = the dark grunge band, ramps = the faction wood plank block,
-event horizon = a constant dark texel on the painted metal ("void" look; the water
-materials' shader only works through the game's own water rendering, not on meshes).
-The ring platform model (RingPlatform.*, the ring building's own model; the gate
-model stays with the station) reuses the same zones: plate top = the BaseMetal
-atlas's concentric-circle block, centered, rim = the painted-metal panel texel,
-route-ring inscription and orb = the flat plaster texel the horizon tints
-through.
+    python3 tools/make_teleporter.py
+
+Plain Python, no Blender: every face is authored in centered local coordinates
+(x right, y up, z back, front entrance at -z), shifted to game tile coordinates
+(0..1) on serialization, and encoded through the shared ../tools/timbermesh.py
+codec with position, normal, tangent, vertex color, and uv0 properties.
+
+A deterministic seeded RNG drives per-stone and per-panel tone mottling, and
+main() verifies byte-identical determinism plus material whitelists against the
+installed game's Blueprints.zip (when present).
 """
 
+import hashlib
+import json
 import math
-import struct
+import os
+import random
+import sys
+import zipfile
 import zlib
 from pathlib import Path
 
 MOD_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import timbermesh as tm  # noqa: E402
 
-# Tile is 1x1 world units with the origin at its corner; X/Z horizontal, Y up.
-R_MAJOR, R_MINOR = 0.42, 0.075   # outer radius 0.495: crown at 0.99, sides at
-                                  # 0.005..0.995, all inside the cell so a
-                                  # platform over the station never fights it
-CX, CY, CZ = 0.5, R_MAJOR + R_MINOR, 0.5  # ring center: bottom touches the tile floor
-U_SEG, V_SEG = 64, 16
-HORIZON_R = R_MAJOR - R_MINOR    # horizon fills the ring bore exactly (no gap)
-HORIZON_SEG = 48
-# With the ring grounded and the horizon at bore radius, the horizon's lower
-# edge sits exactly 2*R_MINOR (the toroid thickness) above the floor; the
-# ramps rise to meet it there.
-RAMP_H = 2 * R_MINOR
-RAMP_RUN = 0.32                  # run of each slope; the plateau between the
-                                 # two slopes spans 1 - 2*RAMP_RUN, and a
-                                 # longer run keeps the taper gradual
-RAMP_CHAMFER = 0.06              # side inset: adjacent ramps form a V-groove
-RAIL_H = 0.32                    # hand-rail height above the walking surface
-RAIL_HALF = 0.017                # rail bar / post cross-section half-width
-# Event-horizon swirl: a dark void disc plus bright spiral arm strips in child
-# nodes carrying a "Spin" node animation. The game lerps node rotations with
-# Quaternion.Lerp, which does NOT take the shortest path across the ±180°
-# quaternion hemisphere: a full 360° spin would visibly kick backward once per
-# revolution, so the animation is a gentle sway plus a radial pulse instead,
-# which loops cleanly and reads as inward flow over the void.
-SPIN_FRAMES, SPIN_FRAMERATE = 12, 3     # 12 frames @ 3 fps = 4 s loop
-SWAY_DEG, PULSE = 16.0, 0.05            # ±16° arm sway, ±5% radial breathing
-SPIRAL_ARMS, SPIRAL_TWIST = 4, 1.6      # arm count / rim-to-eye curl (radians)
-ARM_INNER, ARM_OUTER, ARM_SEG = 0.14, 0.94, 8   # arm radial span (× HORIZON_R)
-ARM_HALF_WIDTH = 0.10                   # arm angular half-width at the eye (rad)
-# Traveller body: the node is hidden on the building (both node components hide
-# it at Awake); the transit visual clones it as the in-flight body and aims its
-# local +Z at the exit, so the rounded front cap leads and the taper trails.
-# The clone also stretches Z (StreamStretch 2.5) and scales by
-# RingNetwork.TravellerScale (0.4). The front cap is a shallow ellipsoid cap
-# (ORB_FRONT radii deep) because a full hemisphere stretched 2.5x reads as a
-# pointed football nose; 0.4 radii lands the stretched nose about as long as
-# it is wide, a blunt dome.
-ORB_R = 0.42
-ORB_FRONT = 0.4                   # front cap depth in fat radii ahead of the equator
-ORB_TAIL = 1.25                   # tail length in fat radii behind the equator
-ORB_LAT, ORB_LON = 16, 24         # profile bands total (8 per arm) / around
+GAME_DATA = Path(os.environ.get(
+    "GAME_DATA",
+    Path.home() / ".local/share/Steam/steamapps/common/Timberborn/Timberborn_Data"))
+SEED = 20261202
+OFFSET = (0.5, 0.0, 0.5)
 
-# Ring platform (the ring building's own model; the station keeps the gate):
-# a flush circular plate set into the tile, measured against the game's nav:
-# the ring tile's walk node sits at terrain level (Player.log corner Y), so
-# the top is a thin lip above ground and beaver feet rest on it. The plate
-# sinks below terrain so no face is coplanar with it (the rails' shimmer
-# guard, applied to the ground).
-PLATFORM_R = 0.47                  # fills the 1x1 tile as a circle
-PLATFORM_H = 0.05                  # clears the game's dirt tile top (0.04)
-PLATFORM_SINK = 0.02               # bottom below terrain (no coplanar face)
-PLATFORM_SEG = 48
-# The route indicator: five concentric pale annuli (the Stargate platform's
-# inert inscription look), raised 4 mm above the plate so feet pass over
-# them. RingNode shows the node only while the route can carry someone.
-ROUTE_RING_RADII = (0.13, 0.19, 0.25, 0.31, 0.37)
-ROUTE_RING_WIDTH = 0.022
-ROUTE_RING_RISE = 0.004
-ROUTE_RING_CENTER_R = 0.07
-# Plate-top UV rect: the BaseMetal atlas's concentric-circle block (the
-# square block above the honeycomb), interior measured at x 483-638,
-# y 163-316 in the 640-px atlas, same spot in both factions. Mapped once
-# over the plate's bounding square, so the circle sits centered.
-PLATE_UV = (0.7547, 0.5062, 0.9969, 0.7453)   # u0, v0, u1, v1
-# Transport rings (the sweep effect's clone source): five solid tori hugging
-# the plate edge, stacked with gaps like slices of a cylinder. Their crown
-# stays inside the plate's 0.47 rim and their bore clears the 0.37
-# inscription ring. The node hides on the building; the transit visual clones
-# it at the plate's top center (the RouteRing node's position), where the
-# node carries one child node per ring at its stacked slot height, so the
-# rings can emerge from the plate ring by ring and sink back into it
-# (DESIGN.md#rides). Each torus rests against its node origin (bore a minor
-# radius up).
-TR_MAJOR_R, TR_MINOR_R = 0.4125, 0.0375
-TR_PITCH, TR_COUNT = 0.135, 5
-TR_MAJOR_SEG, TR_MINOR_SEG = 32, 12
+# ---------------------------------------------------------------- dimensions
+# 1x1x1 tile centered at (0, y, 0); shifted by OFFSET=(0.5, 0, 0.5) at export.
+# Front entrance is -z; crown stays under Y=0.99 so stacked platforms never clip.
+HALF = 0.495
+PLINTH_TOP = 0.040
+PLINTH_BED = 0.030
+PLINTH_SINK = -0.015
+PLINTH_BEVEL = 0.010
 
-VARIANTS = {
-    "IronTeeth": {
-        # PaintedMetal.IronTeeth: blue corrugated metal, 8 panels per atlas width
-        "ring_material": "PaintedMetal.IronTeeth",
-        "tread_material": "BaseMetal.IronTeeth",
-        "rail_u": 0.9697,        # bright panel texel for the hand rails
-        # The game's own dark planks: IrregularPlanks_D_Grey atlas under a warm
-        # dark-brown tint (0.31, 0.267, 0.208), a proper dark wood rather than
-        # the bright orange PlanksWithMetal the pedestal shipped with. The rect
-        # spans exactly two plank cells, edges on measured gap centers, so the
-        # walkway tiling seams land on real texture gaps.
-        "plinth_material": "IrregularPlanks_DarkBrown.IronTeeth",
-        "wood_uv_rect": (0.2681, 0.40, 0.519, 0.58),  # u0, v0, u1, v1
-    },
+# Stargate ring (X-Y plane at z=0, walked through along Z)
+GATE_CY = 0.500
+GATE_R_OUT = 0.452
+GATE_R_CHEV_OUT = 0.476
+GATE_R_TOP_CHEV_OUT = 0.484
+GATE_R_TRACK_OUT = 0.386
+GATE_R_TRACK_IN = 0.376
+GATE_R_IN = 0.312
+GATE_HALF_Z = 0.056
+GATE_CHAMFER_R = 0.013
+GATE_CHAMFER_Z = 0.014
+GATE_GLYPH_Z = 0.041
+GATE_GROOVE_Z = 0.034
+GATE_SEG = 36
+CHEVRON_COUNT = 9
+# Bottom 2 chevrons (k=4, 5 at 250 deg and 290 deg) are buried inside the pedestal
+# cradle just like the SG-1 Stargate, leaving the 7 iconic upper chevrons proud.
+VISIBLE_CHEVRONS = (0, 1, 2, 3, 6, 7, 8)
+
+# Pedestal cradle and walk-in approach ramp
+RAMP_TOP_Y = 0.172
+RAMP_W_HALF = 0.228
+CRADLE_Z = 0.128
+CRADLE_TOP_Y = 0.228
+
+# Event horizon and calm 4-second counter-drifting liquid shimmer loop (48 frames @ 12 fps)
+HORIZON_R = GATE_R_IN + 0.005
+HORIZON_SEG = 28
+SPIN_FRAMES, SPIN_FRAMERATE = 48, 12
+SWAY_DEG, PULSE = 8.0, 0.055
+
+# Ring Platform (flush ceremonial dais clearing the 0.04-high DirtPath tile)
+PLATFORM_R_OUT = 0.476
+PLATFORM_R_TRENCH_OUT = 0.412
+PLATFORM_R_TRENCH_IN = 0.334
+PLATFORM_R_DECK = 0.336
+PLATFORM_H_RIM = 0.064
+PLATFORM_H_DECK = 0.058
+PLATFORM_H_TRENCH = 0.045
+PLATFORM_SINK = -0.020
+PLATFORM_SEG = 32
+ROUTE_RING_Y = PLATFORM_H_DECK
+ROUTE_RING_RISE = 0.005
+
+# Five sculpted Stargate transport rings (Ring0..Ring4 under TransportRings)
+TR_COUNT = 5
+TR_BASE_Y = 0.020
+TR_PITCH = 0.140
+TR_R_OUT = 0.408
+TR_R_IN = 0.352
+TR_H = 0.080
+TR_BEVEL = 0.014
+TR_SEG = 24
+TR_RIBS = 8
+
+# ---------------------------------------------------------------- atlas regions
+# Measured on extracted game atlases (Plaster_D_White, BaseMetal_D1/D2, BaseWood_1K_D_*).
+TEXEL = 0.5
+PLASTER_UV = (0.4141, 0.3516)  # exact match for TeleporterNode.HorizonTexel
+STONE_TEXEL = (0.50, 0.50)
+STONE_ZONES = (
+    (0.505, 0.745, 0.900, 0.985),
+    (0.025, 0.745, 0.300, 0.872),
+    (0.505, 0.625, 0.975, 0.720),
+    (0.750, 0.195, 0.975, 0.305),
+    (0.440, 0.195, 0.550, 0.305),
+    (0.130, 0.315, 0.250, 0.430),
+    (0.320, 0.315, 0.420, 0.430),
+)
+STONE_ALL = (0.02, 0.02, 0.98, 0.98)
+
+METAL_SHEET = (0.025, 0.525, 0.475, 0.975)
+METAL_PLAIN = (0.508, 0.258, 0.742, 0.492)
+METAL_SLATS = (
+    (0.508, 0.508, 0.556, 0.618),
+    (0.568, 0.508, 0.618, 0.618),
+    (0.628, 0.508, 0.678, 0.618),
+    (0.688, 0.508, 0.742, 0.618),
+)
+METAL_RING_DISC = (0.758, 0.510, 0.994, 0.742)
+METAL_TILE_ONE = (0.762, 0.132, 0.870, 0.240)  # single clean square bolted metal plate
+
+WOOD_GRAIN = (
+    (0.030, 0.075), (0.120, 0.168), (0.195, 0.240),
+    (0.262, 0.300), (0.330, 0.372), (0.398, 0.440),
+)
+WOOD_GRAIN_TILES = [(a, 0.560, b, 0.940) for a, b in WOOD_GRAIN]
+WOOD_LOG_END = (0.643, 0.175, 0.044)
+
+# ---------------------------------------------------------------- factions
+FACTIONS = {
     "Folktails": {
-        # PaintedMetal.Folktails: yellow corrugated metal, 8 panels per atlas width
-        "ring_material": "PaintedMetal.Folktails",
-        "tread_material": "BaseMetal.Folktails",
-        "rail_u": 0.5830,
-        # Same logic: LightBrown's tinted khaki reads as straw; this atlas is
-        # baked walnut planks at full brightness. Gap-centered two-cell rect
-        # (measured), matching the IronTeeth tiling scheme.
-        "plinth_material": "IrregularPlanks_Brown.Folktails",
-        "wood_uv_rect": (0.2261, 0.42, 0.4658, 0.61),   # two plank cells
+        "stone": "Plaster_White.Folktails",
+        "metal": "BaseMetal.Folktails",
+        "wood": "BaseWood_Brown.Folktails",
+        "tread_wood": "BaseWood_LightBrown.Folktails",
+        "accent": "BaseWood_LightBrown.Folktails",
+        "horizon": "Plaster_White.Folktails",
+        "plinth_tint": (0.76, 0.73, 0.67),
+        "cradle_tint": (0.83, 0.79, 0.73),
+        "gate_tint": (0.84, 0.83, 0.82),
+        "glyph_tint": (1.08, 1.04, 0.98),
+        "chevron_tint": (0.64, 0.60, 0.56),
+        "chevron_glow": (1.08, 0.58, 0.15),
+        "medallion_tint": (0.96, 0.92, 0.86),
+        "stowed_tint": (0.88, 0.84, 0.78),
+        "lug_tint": (0.72, 0.68, 0.62),
+        "route_tint": (0.98, 0.96, 0.86),
+        "round_posts": True,
+        "moss": True,
+    },
+    "IronTeeth": {
+        "stone": "Plaster_White.IronTeeth",
+        "metal": "BaseMetal.IronTeeth",
+        "wood": "BaseWood_DarkBrown.IronTeeth",
+        "tread_wood": "BaseWood_Grey.IronTeeth",
+        "accent": "BaseWood_Indigo.IronTeeth",
+        "horizon": "Plaster_White.IronTeeth",
+        "plinth_tint": (0.62, 0.67, 0.75),
+        "cradle_tint": (0.69, 0.74, 0.82),
+        "gate_tint": (0.76, 0.81, 0.89),
+        "glyph_tint": (1.06, 1.10, 1.16),
+        "chevron_tint": (0.55, 0.60, 0.68),
+        "chevron_glow": (1.14, 0.45, 0.12),
+        "medallion_tint": (0.88, 0.92, 0.98),
+        "stowed_tint": (0.80, 0.85, 0.92),
+        "lug_tint": (0.60, 0.66, 0.74),
+        "route_tint": (0.88, 0.95, 1.04),
+        "round_posts": False,
+        "moss": False,
     },
 }
 
-# Flat near-white texel in the Plaster_* atlas (brightest flat 16px block). The
-# horizon samples this constant texel so the runtime per-district _Color tint
-# lands as a pure hue: tinting multiplies the texture, which would muddy any
-# colored base.
-HORIZON_MATERIAL = "Plaster_White"
-PLASTER_UV = (0.4141, 0.3516)
+
+# ---------------------------------------------------------------- vectors
+
+def add(a, b):
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
 
 
-# ---------------------------------------------------------------- proto wire
-
-def varint(value: int) -> bytes:
-    if value < 0:
-        value &= (1 << 64) - 1          # negative int32 -> sign-extended 64-bit
-    out = bytearray()
-    while True:
-        b = value & 0x7F
-        value >>= 7
-        out.append(b | (0x80 if value else 0))
-        if not value:
-            return bytes(out)
+def sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
 
 
-def tag(field: int, wire: int) -> bytes:
-    return varint((field << 3) | wire)
+def mul(a, k):
+    return (a[0] * k, a[1] * k, a[2] * k)
 
 
-def f_string(field: int, value: str) -> bytes:
-    data = value.encode("utf-8")
-    return tag(field, 2) + varint(len(data)) + data
+def had(a, b):
+    return (a[0] * b[0], a[1] * b[1], a[2] * b[2])
 
 
-def f_bytes(field: int, value: bytes) -> bytes:
-    return tag(field, 2) + varint(len(value)) + value
+def dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
-def f_message(field: int, value: bytes) -> bytes:
-    return f_bytes(field, value)
+def cross(a, b):
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
 
 
-def f_float(field: int, value: float) -> bytes:
-    return tag(field, 5) + struct.pack("<f", value)
+def unit(a):
+    length = math.sqrt(dot(a, a))
+    return mul(a, 1.0 / length) if length > 1e-12 else (0.0, 0.0, 0.0)
 
 
-def f_varint(field: int, value: int) -> bytes:
-    return tag(field, 0) + varint(value)
+def lerp(a, b, t):
+    return a + (b - a) * t
 
 
-def packed_ints(field: int, values: list[int]) -> bytes:
-    body = b"".join(varint(v) for v in values)
-    return tag(field, 2) + varint(len(body)) + body
+def lerp3(a, b, t):
+    return (lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t))
 
 
-# ---------------------------------------------------------------- geometry
-
-def torus(variant: dict):
-    """Ring torus in the X-Y plane (walk through it along Z).
-
-    UVs: hexagonal tread plate from the BaseMetal atlas. The zone at
-    u 0.762-0.997, v 0.248-0.429 holds a 4x2 hexagon cell block; a 4-segment
-    mirror wrap turns it into ~15 near-square columns around the ring with 2
-    rows along the tube. The grout lines land on every mirror crease and on
-    the u wrap, so the mapping is seamless. The rails stay on the faction
-    PaintedMetal panel texel for contrast."""
-    verts, norms, uvs = [], [], []
-    for i in range(U_SEG):
-        u = 2 * math.pi * i / U_SEG
-        cu, su = math.cos(u), math.sin(u)
-        m = abs((i / U_SEG * 4) % 2 - 1)
-        tu = 0.762 + m * 0.235
-        for j in range(V_SEG):
-            v = 2 * math.pi * j / V_SEG
-            cv, sv = math.cos(v), math.sin(v)
-            verts.append((CX + (R_MAJOR + R_MINOR * cv) * cu,
-                          CY + (R_MAJOR + R_MINOR * cv) * su,
-                          CZ + R_MINOR * sv))
-            norms.append((cu * cv, su * cv, sv))
-            vt = (j / V_SEG + 0.5) % 1.0
-            uvs.append((tu, 0.248 + vt * 0.181))
-    idx = []
-    for i in range(U_SEG):
-        i2 = (i + 1) % U_SEG
-        for j in range(V_SEG):
-            j2 = (j + 1) % V_SEG
-            a = i * V_SEG + j
-            b = i2 * V_SEG + j
-            c = i2 * V_SEG + j2
-            d = i * V_SEG + j2
-            idx += [a, b, c, a, c, d]
-    return verts, norms, uvs, [(idx, variant["tread_material"])]
+UP, DOWN = (0.0, 1.0, 0.0), (0.0, -1.0, 0.0)
+X, Y, Z = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
 
 
-def horizon_disc(variant: dict):
-    """Static double-sided "void" disc filling the ring, in its own child node's
-    local space (the node sits at the ring center). Flat plaster-white texel:
-    water shaders only render through the game's water system and collapse on
-    building meshes (verified in game twice), and a neutral base lets the game
-    tint the disc to the district's color at runtime (unpaired nodes stay
-    hidden entirely)."""
-    uv = PLASTER_UV
-    verts, norms, uvs = [], [], []
-    center_front = len(verts)
-    verts.append((0.0, 0.0, 0.004)); norms.append((0.0, 0.0, 1.0)); uvs.append(uv)
-    center_back = len(verts)
-    verts.append((0.0, 0.0, -0.004)); norms.append((0.0, 0.0, -1.0)); uvs.append(uv)
-    for k in range(HORIZON_SEG):
-        a = math.tau * k / HORIZON_SEG
-        x, y = HORIZON_R * math.cos(a), HORIZON_R * math.sin(a)
-        verts.append((x, y, 0.004)); norms.append((0.0, 0.0, 1.0)); uvs.append(uv)
-        verts.append((x, y, -0.004)); norms.append((0.0, 0.0, -1.0)); uvs.append(uv)
-    idx_front, idx_back = [], []
-    for k in range(HORIZON_SEG):
-        f0 = 2 + 2 * k
-        f1 = 2 + 2 * ((k + 1) % HORIZON_SEG)
-        idx_front += [center_front, f0, f1]
-        idx_back += [center_back, f1 + 1, f0 + 1]
-    material = f"{HORIZON_MATERIAL}.{variant['faction']}"
-    return verts, norms, uvs, [(idx_front, material), (idx_back, material)]
+def polar_xz(r, a, y=0.0):
+    return (r * math.cos(a), y, r * math.sin(a))
 
 
-def horizon_arms(variant: dict):
-    """Four spiral arm strips floating just off the void disc, in an animated
-    sibling node. Each arm follows phi(r) = base + SPIRAL_TWIST*(r/R), widening
-    slightly toward the eye; constant UVs pin them to the same flat plaster
-    texel as the disc so the runtime district tint renders them as a pure
-    bright hue against the darkened disc. Double-sided like the rest of the
-    model so the back never disappears."""
-    uv = PLASTER_UV
-    verts, norms, uvs, indices = [], [], [], []
+def polar_xy(r, a, z=0.0, cy=GATE_CY):
+    return (r * math.cos(a), cy + r * math.sin(a), z)
 
-    def add_quad(corners, normal):
+
+def basis(d):
+    seed = Y if abs(d[1]) < 0.9 else X
+    e1 = unit(cross(seed, d))
+    return e1, unit(cross(d, e1))
+
+
+def under_factor(normal, under):
+    return 1.0 - (1.0 - under) * max(0.0, -normal[1])
+
+
+def polygon_normal(points):
+    total = (0.0, 0.0, 0.0)
+    for i, p in enumerate(points):
+        q = points[(i + 1) % len(points)]
+        total = add(total, (
+            (p[1] - q[1]) * (p[2] + q[2]),
+            (p[2] - q[2]) * (p[0] + q[0]),
+            (p[0] - q[0]) * (p[1] + q[1]),
+        ))
+    return unit(total)
+
+
+def triangulate(points, normal):
+    """Ear clipping of a simple polygon; triangles wind along the normal."""
+    e1, e2 = basis(normal)
+    flat = [(dot(p, e1), dot(p, e2)) for p in points]
+    area = sum(
+        flat[i][0] * flat[(i + 1) % len(flat)][1]
+        - flat[(i + 1) % len(flat)][0] * flat[i][1]
+        for i in range(len(flat))
+    )
+    order = list(range(len(flat)))
+    if area < 0:
+        order.reverse()
+
+    def turn(o, a, b):
+        return ((flat[a][0] - flat[o][0]) * (flat[b][1] - flat[o][1])
+                - (flat[a][1] - flat[o][1]) * (flat[b][0] - flat[o][0]))
+
+    def inside(p, a, b, c):
+        return (turn(a, b, p) >= -1e-12
+                and turn(b, c, p) >= -1e-12
+                and turn(c, a, p) >= -1e-12)
+
+    tris = []
+    while len(order) > 3:
+        ear = None
+        for k in range(len(order)):
+            o, a, b = order[k - 1], order[k], order[(k + 1) % len(order)]
+            if turn(o, a, b) <= 1e-12:
+                continue
+            others = [order[j] for j in range(len(order))
+                      if j not in (k - 1, k, (k + 1) % len(order))]
+            if not any(inside(p, o, a, b) for p in others):
+                ear = k
+                break
+        if ear is None:
+            break
+        tris.append((order[ear - 1], order[ear], order[(ear + 1) % len(order)]))
+        del order[ear]
+    for k in range(1, len(order) - 1):
+        tris.append((order[0], order[k], order[k + 1]))
+    return tris
+
+
+def compute_tangent(points, uvs, normal):
+    dp1, dp2 = sub(points[1], points[0]), sub(points[2], points[0])
+    du1 = (uvs[1][0] - uvs[0][0], uvs[1][1] - uvs[0][1])
+    du2 = (uvs[2][0] - uvs[0][0], uvs[2][1] - uvs[0][1])
+    det = du1[0] * du2[1] - du2[0] * du1[1]
+    if abs(det) > 1e-14:
+        t = sub(mul(dp1, du2[1] / det), mul(dp2, du1[1] / det))
+        b = sub(mul(dp2, du1[0] / det), mul(dp1, du2[0] / det))
+        t = sub(t, mul(normal, dot(normal, t)))
+        if dot(t, t) > 1e-14:
+            t = unit(t)
+            return t, (1.0 if dot(cross(normal, t), b) >= 0.0 else -1.0)
+    return unit(cross(normal, X if abs(normal[0]) < 0.9 else Z)), 1.0
+
+
+def uv_fit(corners, rect, axis_u, axis_v):
+    pu = [dot(c, axis_u) for c in corners]
+    pv = [dot(c, axis_v) for c in corners]
+    lo_u, lo_v = min(pu), min(pv)
+    su = (max(pu) - lo_u) or 1.0
+    sv = (max(pv) - lo_v) or 1.0
+    return [
+        (rect[0] + (p - lo_u) / su * (rect[2] - rect[0]),
+         rect[1] + (q - lo_v) / sv * (rect[3] - rect[1]))
+        for p, q in zip(pu, pv)
+    ]
+
+
+def stone_window(node, corners, axes=(X, Y), scale=TEXEL, zones=STONE_ZONES):
+    low = [min(dot(c, a) for c in corners) for a in axes]
+    spans = [max(dot(c, a) for c in corners) - l for a, l in zip(axes, low)]
+    s = min(scale, 0.96 / max(max(spans), 1e-6))
+    rooms = [z for z in zones if spans[0] * s <= z[2] - z[0] and spans[1] * s <= z[3] - z[1]]
+    zone = rooms[node.rng.randrange(len(rooms))] if rooms else STONE_ALL
+    origin = [node.rng.uniform(zone[k], zone[k + 2] - span * s) for k, span in enumerate(spans)]
+    return lambda cs: [
+        (origin[0] + (dot(c, axes[0]) - low[0]) * s,
+         origin[1] + (dot(c, axes[1]) - low[1]) * s)
+        for c in cs
+    ]
+
+
+def metal_window(node, corners, axes=(X, Y), scale=0.45, rect=METAL_SHEET):
+    low = [min(dot(c, a) for c in corners) for a in axes]
+    spans = [max(dot(c, a) for c in corners) - l for a, l in zip(axes, low)]
+    rw, rh = rect[2] - rect[0], rect[3] - rect[1]
+    s = min(scale, rw * 0.92 / max(spans[0], 1e-6), rh * 0.92 / max(spans[1], 1e-6))
+    ou = node.rng.uniform(rect[0], rect[2] - spans[0] * s)
+    ov = node.rng.uniform(rect[1], rect[3] - spans[1] * s)
+    return lambda cs: [
+        (ou + (dot(c, axes[0]) - low[0]) * s,
+         ov + (dot(c, axes[1]) - low[1]) * s)
+        for c in cs
+    ]
+
+
+# ---------------------------------------------------------------- mesh node
+
+class Node:
+    """Flat-shaded mesh node carrying per-vertex color, tangent, normal, and uv0."""
+
+    def __init__(self, name, rng, parent=-1, position=(0.0, 0.0, 0.0),
+                 rotation=(0.0, 0.0, 0.0, 1.0), scale=(1.0, 1.0, 1.0)):
+        self.name = name
+        self.rng = rng
+        self.parent = parent
+        self.position = position
+        self.rotation = rotation
+        self.scale = scale
+        self.tint = (1.0, 1.0, 1.0)
+        self.parts = {}
+        self.animation = None
+
+    def face(self, corners, material, uv, tone=1.0, out=UP):
+        pts = [tuple(float(c) for c in p) for p in corners]
+        count = len(pts)
+        uvs = [uv] * count if isinstance(uv, tuple) else list(uv)
+        tones = [tone] * count if isinstance(tone, (int, float, tuple)) else list(tone)
+        if len(uvs) != count or len(tones) != count:
+            raise ValueError(f"{self.name}: {count} corners, {len(uvs)} uvs, {len(tones)} tones")
+        normal = polygon_normal(pts)
+        if dot(normal, normal) < 1e-12:
+            return
+        if dot(normal, out) < 0.0:
+            pts.reverse()
+            uvs.reverse()
+            tones.reverse()
+            normal = mul(normal, -1.0)
+        verts, indices = self.parts.setdefault(material, [[], []])
         base = len(verts)
-        for p in corners:
-            verts.append(p); norms.append(normal); uvs.append(uv)
-        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3])
-        base = len(verts)
-        for p in reversed(corners):
-            verts.append(p); norms.append(tuple(-c for c in normal)); uvs.append(uv)
-        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3])
+        tan = compute_tangent(pts, uvs, normal)
+        for p, u, t in zip(pts, uvs, tones):
+            if isinstance(t, tuple):
+                rgb = had(self.tint, t)
+            else:
+                rgb = mul(self.tint, float(t))
+            verts.append((p, normal, u, rgb, tan))
+        for tri in triangulate(pts, normal):
+            a, b, c = pts[tri[0]], pts[tri[1]], pts[tri[2]]
+            if a == b or b == c or a == c:
+                continue
+            indices.extend(base + i for i in tri)
 
-    for z in (0.010, -0.010):            # arms on both faces of the void disc
-        for k in range(SPIRAL_ARMS):
-            base_azimuth = math.tau * k / SPIRAL_ARMS
-
-            def azimuth(r: float, side: int) -> float:
-                t = r / HORIZON_R
-                return base_azimuth + SPIRAL_TWIST * t + side * ARM_HALF_WIDTH * (1.0 - 0.55 * t)
-
-            for s in range(ARM_SEG):
-                r0 = HORIZON_R * (ARM_INNER + (ARM_OUTER - ARM_INNER) * s / ARM_SEG)
-                r1 = HORIZON_R * (ARM_INNER + (ARM_OUTER - ARM_INNER) * (s + 1) / ARM_SEG)
-                corners = []
-                for r, side in ((r0, -1), (r0, 1), (r1, 1), (r1, -1)):
-                    phi = azimuth(r, side)
-                    corners.append((r * math.cos(phi), r * math.sin(phi), z))
-                add_quad(corners, (0.0, 0.0, 1.0))
-    return verts, norms, uvs, [(indices, f"{HORIZON_MATERIAL}.{variant['faction']}")]
+    def quad(self, p0, p1, p2, p3, material, uv, tone=1.0, out=UP):
+        self.face([p0, p1, p2, p3], material, uv, tone, out=out)
 
 
-def orb(variant: dict):
-    """The traveller's body: a closed teardrop on the same flat plaster texel
-    as the horizon, so the runtime clone can tint it to the district hue and
-    light it through the game's own highlight emission channel (MaterialColorer
-    writes _EmissionColor on any EnvironmentURP material; verified against the
-    game's highlight pipeline). The axis is +Z: a shallow rounded front cap
-    (ORB_FRONT radii deep) faces forward and the profile tapers behind the
-    equator over ORB_TAIL radii to a tail tip, because the transit visual
-    aims the clone's +Z at the exit ring before stretching Z, so the blunt
-    end leads the flight (a full hemisphere would stretch into a football
-    nose). Poles (front tip and tail tip) get dedicated triangles: a quad
-    row would collapse into the degenerate triangles the model guard
-    rejects. Winding follows the horizon disc's (CCW seen from outside);
-    normals come from the revolving profile, n = normalize((radial, -r')),
-    continuous at the equator where the cap's slope and the taper's slope
-    both flatten to zero."""
-    uv = PLASTER_UV
-    verts, norms, uvs, idx = [], [], [], []
+# ---------------------------------------------------------------- primitives
 
-    def add(x, y, z, nx, ny, nz):
-        verts.append((x, y, z))
-        norms.append((nx, ny, nz))
-        uvs.append(uv)
-        return len(verts) - 1
+def beveled_box(node, xa, xb, ya, yb, za, zb, bevel, material, uv_fn, tone,
+                top_bevel=True, bottom_face=False):
+    """Axis-aligned box with chamfered top perimeter (DeepWell flagstone/block recipe)."""
+    b = max(0.0, min(bevel, (xb - xa) * 0.4, (zb - za) * 0.4, (yb - ya) * 0.45))
+    mid = ((xa + xb) / 2, (ya + yb) / 2, (za + zb) / 2)
+    y_sh = yb - b if top_bevel and b > 1e-5 else yb
+    low = [(xa, ya, za), (xb, ya, za), (xb, ya, zb), (xa, ya, zb)]
+    sh = [(xa, y_sh, za), (xb, y_sh, za), (xb, y_sh, zb), (xa, y_sh, zb)]
+    top = [(xa + b, yb, za + b), (xb - b, yb, za + b),
+           (xb - b, yb, zb - b), (xa + b, yb, zb - b)] if top_bevel and b > 1e-5 else sh
 
-    front = add(0.0, 0.0, ORB_FRONT * ORB_R, 0.0, 0.0, 1.0)
-    tip = add(0.0, 0.0, -ORB_TAIL * ORB_R, 0.0, 0.0, -1.0)
-    half = ORB_LAT // 2
-
-    def profile():
-        # (z, r, dr/dz) rows from just past the front pole to just short of
-        # the tail tip; the cap is the ellipsoid z = FRONT cos, r = R sin,
-        # the equator row closes it, and the taper r = R cos(pi s / 2)
-        # meets it with matching zero slope
-        rows = []
-        cap_a = ORB_FRONT * ORB_R
-        for k in range(1, half + 1):
-            ang = math.pi / 2 * k / half
-            rows.append((cap_a * math.cos(ang), ORB_R * math.sin(ang),
-                         -(ORB_R / cap_a) * math.cos(ang) / math.sin(ang)))
-        for i in range(1, half):
-            s = i / half
-            rows.append((-ORB_TAIL * ORB_R * s,
-                         ORB_R * math.cos(math.pi / 2 * s),
-                         math.pi / (2 * ORB_TAIL)
-                         * math.sin(math.pi / 2 * s)))
-        return rows
-
-    rings = []
-    for z, r, dr in profile():
-        row = []
-        for i in range(ORB_LON):
-            phi = math.tau * i / ORB_LON
-            # y takes the negative sine so the sphere's row emission below
-            # keeps its CCW-outward winding after the Y-axis to Z-axis remap
-            x, y = r * math.cos(phi), -r * math.sin(phi)
-            rho = math.sqrt(x * x + y * y)
-            nx, ny, nz = x / rho, y / rho, -dr
-            length = math.sqrt(nx * nx + ny * ny + nz * nz)
-            row.append(add(x, y, z, nx / length, ny / length, nz / length))
-        rings.append(row)
-
-    for i in range(ORB_LON):
-        i2 = (i + 1) % ORB_LON
-        idx.extend([front, rings[0][i2], rings[0][i]])
-        idx.extend([tip, rings[-1][i], rings[-1][i2]])
-        for j in range(len(rings) - 1):
-            a, b = rings[j][i], rings[j][i2]
-            c, d = rings[j + 1][i2], rings[j + 1][i]
-            idx.extend([a, b, c, a, c, d])
-    return verts, norms, uvs, [(idx, f"{HORIZON_MATERIAL}.{variant['faction']}")]
-
-
-def plinth(variant: dict):
-    """Single hip-roof solid under the ring, open bottom, one winding per
-    face, nothing coplanar with the terrain or itself. The front/back slopes
-    are eased tapers: a 3-segment smoothstep strip with row-averaged normals,
-    shallow where it leaves the ground and steepening into the plateau, so
-    the profile shades as a curve instead of one 40-degree slab. The walk
-    surfaces carry per-plank UV strips (see plank_uv), the flanks sample the
-    rect once over their height."""
-    u0, v0, u1, v1 = variant["wood_uv_rect"]
-    c, H, run = RAMP_CHAMFER, RAMP_H, RAMP_RUN
-    seg = 3
-    center = (0.5, H / 2, 0.5)
-    verts, norms, uvs, idx = [], [], [], []
-
-    def sub(a, b):
-        return tuple(p - q for p, q in zip(a, b))
-
-    def cross(a, b):
-        return (a[1] * b[2] - a[2] * b[1],
-                a[2] * b[0] - a[0] * b[2],
-                a[0] * b[1] - a[1] * b[0])
-
-    def dot(a, b):
-        return sum(p * q for p, q in zip(a, b))
-
-    def unit(a):
-        ln = dot(a, a) ** 0.5
-        return tuple(p / ln for p in a)
-
-    def slope_rows(z_ground):
-        """Profile rows in increasing z for the slope whose ground edge sits
-        at z_ground: (z, y) pairs with a smoothstep ease. The front slope runs
-        ground -> plateau, the back one plateau -> ground, so both strips emit
-        with the same winding rule."""
-        sgn = 1.0 if z_ground < 0.5 else -1.0
-        def ease(s):
-            return s * s * (3.0 - 2.0 * s)
-        return [(z_ground + sgn * run * t, H * ease(t))
-                for t in [i / seg if sgn > 0 else 1.0 - i / seg
-                          for i in range(seg + 1)]]
-
-    def plank_uv(t, along):
-        """UV for the walk surfaces: planks run along `along` (0..1), the
-        across direction is measured in flank heights (t = x / H), tiling the
-        two-cell rect with a mirror fold every traversal so seams always land
-        on the gap-centered rect edges. Each plank takes a shifted window of
-        the plank-length grain so neighbours don't repeat identically."""
-        m = t % 2.0
-        if m > 1.0:
-            m = 2.0 - m
-        off = (int(t * 2.0) % 3) * 0.15
-        return (u0 + m * (u1 - u0), v0 + (off + along * 0.55) * (v1 - v0))
-
-    def emit_slope(rows):
-        """Tapered strip, two vertices per profile row (the width inset
-        follows height), normals averaged across neighbouring segments so the
-        ease shades smooth. The strip is subdivided into per-plank columns
-        (seams every half-height in x) because the mirrored tiling and the
-        per-plank grain shift both need vertices on every plank seam. Planks
-        run up the slope; rows run in increasing z and the quad order
-        R,L,L,R keeps the winding CCW outward on both slopes."""
-        ins = [c * y / H for _, y in rows]
-        pts = [[(i_, y, z), (1.0 - i_, y, z)] for (z, y), i_ in zip(rows, ins)]
-        qn = []
-        for i in range(len(rows) - 1):
-            n = unit(cross(sub(pts[i][0], pts[i][1]),
-                           sub(pts[i + 1][0], pts[i][1])))
-            mid = [(pts[i][0][k] + pts[i][1][k] + pts[i + 1][0][k]
-                    + pts[i + 1][1][k]) / 4 for k in range(3)]
-            if dot(n, sub(mid, center)) < 0:
-                raise AssertionError("slope strip wound inward")
-            qn.append(n)
-        rn = [unit(tuple(sum(qn[j][k] for j in (i - 1, i) if 0 <= j < len(qn))
-                         for k in range(3))) for i in range(len(rows))]
-        arc = [0.0]
-        for i in range(1, len(rows)):
-            dz = rows[i][0] - rows[i - 1][0]
-            dy = rows[i][1] - rows[i - 1][1]
-            arc.append(arc[-1] + (dz * dz + dy * dy) ** 0.5)
-        arc_max = arc[-1] or 1.0
-        seams = [j * H for j in range(int(2.0 / H) + 2)]
-        for i in range(len(rows) - 1):
-            b_lo, b_hi = ins[i], 1.0 - ins[i]          # visible x, row i
-            t_lo, t_hi = ins[i + 1], 1.0 - ins[i + 1]  # visible x, row i+1
-            xs_b = [b_lo] + [min(max(e, b_lo), b_hi) for e in seams] + [b_hi]
-            xs_t = [t_lo] + [min(max(e, t_lo), t_hi) for e in seams] + [t_hi]
-            for j in range(len(xs_b) - 1):
-                if xs_b[j + 1] - xs_b[j] < 1e-9 or xs_t[j + 1] - xs_t[j] < 1e-9:
-                    continue                     # sliver clipped away by the inset
-                corners = [(xs_b[j + 1], rows[i][1], rows[i][0], rn[i], arc[i]),
-                           (xs_b[j], rows[i][1], rows[i][0], rn[i], arc[i]),
-                           (xs_t[j], rows[i + 1][1], rows[i + 1][0],
-                            rn[i + 1], arc[i + 1]),
-                           (xs_t[j + 1], rows[i + 1][1], rows[i + 1][0],
-                            rn[i + 1], arc[i + 1])]
-                base = len(verts)
-                for x, y, z, n, a in corners:
-                    verts.append((x, y, z)); norms.append(n)
-                    uvs.append(plank_uv(x / (2.0 * H), a / arc_max))
-                idx.extend([base, base + 1, base + 2, base, base + 2, base + 3])
-
-    def emit_flank(x_side):
-        """Planar flank wall: ground-edge bottom, top edge following the
-        eased profile (inset tracks height), fan-triangulated with a flat
-        normal. Planks run along z as horizontal bands stacked up the wall:
-        u spans the wood rect over the wall height, v follows z."""
-        step = 1.0 - 2.0 * x_side
-        back = list(reversed(slope_rows(1.0)))[1:]    # z descending, no ground row
-        front = list(reversed(slope_rows(0.0)))[:-1]  # z descending, no ground row
-        poly = [(x_side, 0.0, 0.0), (x_side, 0.0, 1.0)]
-        poly += [(x_side + step * (c * y / H), y, z) for z, y in back + front]
-        n = unit(cross(sub(poly[1], poly[0]), sub(poly[2], poly[0])))
-        cen = [sum(p[k] for p in poly) / len(poly) for k in range(3)]
-        if dot(n, sub(cen, center)) < 0:
-            n = tuple(-p for p in n)
-            poly = poly[::-1]
-        for i in range(1, len(poly) - 1):
-            base = len(verts)
-            for p in (poly[0], poly[i], poly[i + 1]):
-                verts.append(p); norms.append(n)
-                uvs.append((u0 + (p[1] / H) * (u1 - u0),
-                            v0 + p[2] * (v1 - v0)))
-            idx.extend([base, base + 1, base + 2])
-
-    emit_slope(slope_rows(0.0))
-    emit_slope(slope_rows(1.0))
-    emit_flank(0.0)
-    emit_flank(1.0)
-    # plateau between the two slope tops, subdivided into the same per-plank
-    # columns (seams align with the walkway's at the shared edge); planks keep
-    # running along z, continuous with the walkway's
-    z_lo, z_hi = run, 1.0 - run
-    xs = [c] + [e for e in [j * H for j in range(int(2.0 / H) + 2)]
-                if c < e < 1.0 - c] + [1.0 - c]
-    base = len(verts)
-    for j in range(len(xs) - 1):
-        for x_side, z_side in ((xs[j], z_lo), (xs[j], z_hi),
-                               (xs[j + 1], z_hi), (xs[j + 1], z_lo)):
-            verts.append((x_side, H, z_side)); norms.append((0.0, 1.0, 0.0))
-            uvs.append(plank_uv(x_side / (2.0 * H),
-                                (z_side - run) / (1.0 - 2.0 * run)))
-        idx.extend([base, base + 1, base + 2, base, base + 2, base + 3])
-        base = len(verts)
-    return verts, norms, uvs, [(idx, variant["plinth_material"])]
-
-
-def rails(variant: dict):
-    """Metal hand rails flanking the front entrance only: a sloped bar
-    following the ramp plus a short landing bar, each on two posts. The back
-    ramp gets none: it is the exit face, not an entrance. Lives in its own
-    node so the mesh viewer's ring-pattern override can retune the torus UVs
-    without touching the rail texels. Pinned to a bright panel texel of the
-    ring material so the rails match whatever the torus samples. The bars
-    ride the tube's midline planes (x = CX +/- R_MAJOR), so the landing end
-    sockets into the tube's flank instead of stopping short of it."""
-    verts, norms, uvs, idx = [], [], [], []
-    rail_uv = (variant["rail_u"], 0.5)
-    # z=0 is the building's front in game (the side the placement camera
-    # presents); the z=1 ramp is the exit face and stays bare.
-    for z_far in (0.0,):
-        sgn = 1.0 if z_far < CZ else -1.0
-        z_top = CZ - sgn * RAMP_RUN
-        for sx in (CX - R_MAJOR, CX + R_MAJOR):
-            z_edge = z_far + sgn * 0.05
-            _rail_box(verts, norms, uvs, idx,
-                      (sx, RAIL_H, z_edge), (sx, RAIL_H + RAMP_H, z_top),
-                      RAIL_HALF, rail_uv)
-            _rail_box(verts, norms, uvs, idx,
-                      (sx, RAIL_H + RAMP_H, z_top),
-                      (sx, RAIL_H + RAMP_H, CZ - sgn * 0.03),
-                      RAIL_HALF, rail_uv)
-            # post bases are buried 2 cm into what they stand on: a cap left
-            # exactly at y=0 or y=RAMP_H would be coplanar with the terrain /
-            # plateau plane and shimmer against it from grazing angles
-            _rail_box(verts, norms, uvs, idx,
-                      (sx, -0.02, z_edge), (sx, RAIL_H, z_edge),
-                      RAIL_HALF, rail_uv)
-            _rail_box(verts, norms, uvs, idx,
-                      (sx, RAMP_H - 0.02, z_top), (sx, RAIL_H + RAMP_H, z_top),
-                      RAIL_HALF, rail_uv)
-    return verts, norms, uvs, [(idx, variant["ring_material"])]
-
-
-def _rail_box(verts, norms, uvs, idx, p0, p1, half, uv):
-    """Square-profile bar from p0 to p1 (rails slope only in the Y-Z plane),
-    every face pinned to the single metal texel `uv`."""
-    dx, dy, dz = (b - a for a, b in zip(p0, p1))
-    ln = (dx * dx + dy * dy + dz * dz) ** 0.5
-    d = (dx / ln, dy / ln, dz / ln)
-    side = (1.0, 0.0, 0.0)
-    up = (0.0, d[2], -d[1])            # perpendicular to d, in the Y-Z plane
-    corners = []
-    for p in (p0, p1):
-        for s in (-1.0, 1.0):
-            for u in (-1.0, 1.0):
-                corners.append((p[0] + s * half * side[0] + u * half * up[0],
-                                p[1] + s * half * side[1] + u * half * up[1],
-                                p[2] + s * half * side[2] + u * half * up[2]))
-    faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 2, 6, 4),
-             (1, 5, 7, 3), (0, 4, 5, 1), (2, 3, 7, 6)]
-    for a, b, cc, dd in faces:
-        base = len(verts)
-        quad_pts = (corners[a], corners[b], corners[cc], corners[dd])
-        e1 = tuple(q2 - q1 for q1, q2 in zip(quad_pts[0], quad_pts[1]))
-        e2 = tuple(q2 - q1 for q1, q2 in zip(quad_pts[0], quad_pts[3]))
-        n = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
-             e1[0] * e2[1] - e1[1] * e2[0])
-        ln2 = (n[0] ** 2 + n[1] ** 2 + n[2] ** 2) ** 0.5 or 1.0
-        n = (n[0] / ln2, n[1] / ln2, n[2] / ln2)
-        for p in quad_pts:
-            verts.append(p); norms.append(n); uvs.append(uv)
-        idx.extend([base, base + 1, base + 2, base, base + 2, base + 3])
-
-
-def _circle_point(cx: float, cz: float, r: float, a: float,
-                  y: float) -> tuple[float, float, float]:
-    """Point on an X-Z circle using the same axis substitution as the proven
-    torus/horizon windings (x = cos a, z = -sin a): their Unity-facing
-    chirality carries over, so fans keep facing up and walls keep facing
-    outward without guesswork."""
-    return (cx + r * math.cos(a), y, cz - r * math.sin(a))
-
-
-def platform_base(variant: dict):
-    """The circular plate the ring building becomes: the atlas's
-    concentric-circle block mapped once, centered, over the top
-    (PLATE_UV), painted-metal rim wall, bottom sunk below
-    terrain so no face is coplanar with it. The top clears the game's dirt
-    tile (DirtPath children render under the plate: DESIGN.md#ring-pairs),
-    so the plate reads as set into a path."""
-    verts, norms, uvs, idx = [], [], [], []
-    tread_material = variant["tread_material"]
-    rim_uv = (variant["rail_u"], 0.5)
-    seg = PLATFORM_SEG
-    y_top, y_bot = PLATFORM_H, -PLATFORM_SINK
-
-    def add(p, n, uv):
-        verts.append(p); norms.append(n); uvs.append(uv)
-        return len(verts) - 1
-
-    def tread_uv(x, z):
-        u0, v0, u1, v1 = PLATE_UV
-        s = (x - 0.5 + PLATFORM_R) / (2 * PLATFORM_R)
-        t = (z - 0.5 + PLATFORM_R) / (2 * PLATFORM_R)
-        return (u0 + s * (u1 - u0), v0 + t * (v1 - v0))
-
-    def tread_circle(r):
-        return [add(_circle_point(0.5, 0.5, r, a, y_top),
-                    (0.0, 1.0, 0.0), tread_uv(0.5 + r * math.cos(a),
-                                              0.5 - r * math.sin(a)))
-                for a in (math.tau * k / seg for k in range(seg))]
-
-    center = add((0.5, y_top, 0.5), (0.0, 1.0, 0.0), tread_uv(0.5, 0.5))
-    inner = tread_circle(PLATFORM_R * 0.5)
-    outer = tread_circle(PLATFORM_R)
-    for k in range(seg):
-        k2 = (k + 1) % seg
-        idx.extend([center, inner[k], inner[k2]])
-        idx.extend([inner[k], outer[k], outer[k2], inner[k],
-                    outer[k2], inner[k2]])
-    for k in range(seg):
-        k2 = (k + 1) % seg
-        base = len(verts)
-        for a in (math.tau * k / seg, math.tau * k2 / seg):
-            for y in (y_bot, y_top):
-                verts.append(_circle_point(0.5, 0.5, PLATFORM_R, a, y))
-                norms.append(_radial(a))
-                uvs.append(rim_uv)
-        # torus quad order under the substitution: (k, bot), (k2, bot),
-        # (k2, top), (k, top) reads outward with profile increasing
-        idx.extend([base, base + 2, base + 3, base, base + 3, base + 1])
-    bcenter = add((0.5, y_bot, 0.5), (0.0, -1.0, 0.0), rim_uv)
-    bring = [add(_circle_point(0.5, 0.5, PLATFORM_R, math.tau * k / seg,
-                               y_bot), (0.0, -1.0, 0.0), rim_uv)
-             for k in range(seg)]
-    for k in range(seg):
-        k2 = (k + 1) % seg
-        idx.extend([bcenter, bring[k2], bring[k]])
-    return verts, norms, uvs, [(idx, tread_material)]
-
-
-def square_base(variant: dict):
-    """Square plinth under the circular plate: a full-tile frustum tapering
-    up to a smaller square the plate overhangs. Sits deeper than the plate's
-    sunk bottom (no coplanar face) and ends a visible step below the tread
-    top, so the plate reads as seated on it. Plinth material and wood rect
-    match the station's plinth: DESIGN.md#ring-pairs. Every face follows the
-    proven plate windings (tread fan up, bottom fan down, rim wall out), and
-    a signed-volume assert fails the build if any face ever inverts."""
-    u0, v0, u1, v1 = variant["wood_uv_rect"]
-    y0, y1 = -PLATFORM_SINK - 0.01, PLATFORM_H - 0.015
-    w0, w1 = 0.5, 0.34
-    h, run = y1 - y0, w0 - w1
-    slope = math.hypot(h, run)
-    angs = [math.tau * (k + 0.5) / 4 for k in range(4)]
-    ring0 = [(0.5 + w0 * math.cos(a), 0.5 - w0 * math.sin(a)) for a in angs]
-    ring1 = [(0.5 + w1 * math.cos(a), 0.5 - w1 * math.sin(a)) for a in angs]
-    verts, norms, uvs, idx = [], [], [], []
-
-    def add(p, n, uv):
-        verts.append(p); norms.append(n); uvs.append(uv)
-        return len(verts) - 1
-
-    def side_uv(t, y):
-        return (u0 + t * (u1 - u0), v0 + (y - y0) / h * (v1 - v0))
-
+    t_rgb = tone if isinstance(tone, tuple) else (tone, tone, tone)
+    node.face(top, material, uv_fn(top, (X, Z)), t_rgb, out=UP)
+    if top_bevel and b > 1e-5:
+        for k in range(4):
+            n = (k + 1) % 4
+            cham = [sh[k], top[k], top[n], sh[n]]
+            out = sub(mul(add(add(sh[k], sh[n]), add(top[k], top[n])), 0.25), mid)
+            node.face(cham, material, uv_fn(cham, (X, Z)), mul(t_rgb, 0.96), out=out)
+    side_axes = ((X, Y), (Z, Y), (X, Y), (Z, Y))
+    side_outs = ((0.0, 0.0, -1.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (-1.0, 0.0, 0.0))
+    side_shades = (0.88, 0.84, 0.80, 0.84)
     for k in range(4):
-        k2 = (k + 1) % 4
-        ox = (ring0[k][0] + ring0[k2][0]) - 1.0
-        oz = (ring0[k][1] + ring0[k2][1]) - 1.0
-        ol = math.hypot(ox, oz)
-        n = (ox / ol * h / slope, run / slope, oz / ol * h / slope)
-        v0_ = add((ring0[k][0], y0, ring0[k][1]), n, side_uv(0.0, y0))
-        v1_ = add((ring0[k2][0], y0, ring0[k2][1]), n, side_uv(1.0, y0))
-        v2_ = add((ring1[k2][0], y1, ring1[k2][1]), n, side_uv(1.0, y1))
-        v3_ = add((ring1[k][0], y1, ring1[k][1]), n, side_uv(0.0, y1))
-        idx.extend([v0_, v2_, v3_, v0_, v3_, v1_])
-    center = add((0.5, y1, 0.5), (0.0, 1.0, 0.0), (u0, v0))
-    top = [add((x, y1, z), (0.0, 1.0, 0.0),
-               (u0 + (x - 0.5 + w1) / (2 * w1) * (u1 - u0),
-                v0 + (z - 0.5 + w1) / (2 * w1) * (v1 - v0)))
-           for x, z in ring1]
+        n = (k + 1) % 4
+        if y_sh > ya + 1e-5:
+            wall = [low[k], sh[k], sh[n], low[n]]
+            node.face(wall, material, uv_fn(wall, side_axes[k]),
+                      [mul(t_rgb, side_shades[k] * 0.88), mul(t_rgb, side_shades[k]),
+                       mul(t_rgb, side_shades[k]), mul(t_rgb, side_shades[k] * 0.88)],
+                      out=side_outs[k])
+    if bottom_face:
+        node.face(low, material, uv_fn(low, (X, Z)), mul(t_rgb, 0.45), out=DOWN)
+
+
+def beam(node, a, b, thin, half_thin, half_wide, material, rect, tone=1.0,
+         under=0.6, caps=True, tiles=None):
+    d = unit(sub(b, a))
+    e_thin = unit(sub(thin, mul(d, dot(thin, d))))
+    e_wide = cross(d, e_thin)
+    low = [add(a, add(mul(e_thin, s * half_thin), mul(e_wide, w * half_wide)))
+           for s, w in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    high = [add(p, sub(b, a)) for p in low]
+    faces = (
+        ([low[1], high[1], high[2], low[2]], e_thin, e_wide),
+        ([low[3], high[3], high[0], low[0]], mul(e_thin, -1.0), e_wide),
+        ([low[2], high[2], high[3], low[3]], e_wide, e_thin),
+        ([low[0], high[0], high[1], low[1]], mul(e_wide, -1.0), e_thin),
+    )
+    for corners, out, across in faces:
+        tile = rect if not tiles else tiles[node.rng.randrange(len(tiles))]
+        node.face(corners, material, uv_fit(corners, tile, across, d),
+                  tone * under_factor(out, under), out=out)
+    if caps:
+        for corners, out in ((high, d), (low, mul(d, -1.0))):
+            node.face(corners, material, uv_fit(corners, rect, e_thin, e_wide),
+                      tone * 0.88, out=out)
+
+
+def prism(node, start, direction, radius, sides, material, rect, tone=1.0,
+          tone_end=None, radius_end=None, caps=(), cap_style="flat", tiles=None,
+          under=0.6):
+    axis = unit(direction)
+    e1, e2 = basis(axis)
+    radius_end = radius if radius_end is None else radius_end
+    phase = math.pi / sides
+
+    def ring(r):
+        return [
+            add(add(start, mul(e1, r * math.cos(math.tau * k / sides + phase))),
+                mul(e2, r * math.sin(math.tau * k / sides + phase)))
+            for k in range(sides)
+        ]
+
+    ring_a = ring(radius)
+    ring_far = add(start, direction)
+    ring_b = [add(p, direction) for p in ring(radius_end)]
+    center = add(start, mul(direction, 0.5))
+    tone_end = tone if tone_end is None else tone_end
+    for k in range(sides):
+        a, b = ring_a[k], ring_a[(k + 1) % sides]
+        corners = [a, b, ring_b[(k + 1) % sides], ring_b[k]]
+        lift = under_factor(polygon_normal(corners), under)
+        tile = rect if not tiles else tiles[node.rng.randrange(len(tiles))]
+        node.face(corners, material, uv_fit(corners, tile, unit(sub(b, a)), axis),
+                  [tone * lift, tone * lift, tone_end * lift, tone_end * lift],
+                  out=sub(add(a, b), add(center, center)))
+    for end in caps:
+        at_end = end == "end"
+        cap_ring, origin, cap_r = (ring_b, ring_far, radius_end) if at_end else (ring_a, start, radius)
+        local = [(dot(sub(p, origin), e1), dot(sub(p, origin), e2)) for p in cap_ring]
+        if cap_style == "log":
+            cu, cv, cr = WOOD_LOG_END
+            uv = [(cu + p[0] * cr / cap_r, cv + p[1] * cr / cap_r) for p in local]
+        else:
+            uv = [(rect[0] + (0.5 + p[0] / (2 * cap_r)) * (rect[2] - rect[0]),
+                   rect[1] + (0.5 + p[1] / (2 * cap_r)) * (rect[3] - rect[1])) for p in local]
+        node.face(cap_ring, material, uv, tone_end if at_end else tone,
+                  out=mul(axis, 1.0 if at_end else -1.0))
+
+
+def stone_tone(rng, lo=0.78, hi=1.02, swing=0.05):
+    t = rng.uniform(lo, hi)
+    h = rng.uniform(-swing, swing)
+    return (t * (1.0 + h), t, t * (1.0 - h))
+
+
+def stone_uv_factory(node, scale=0.55):
+    def make(corners, axes):
+        return stone_window(node, corners, axes, scale)(corners)
+    return make
+
+
+def metal_uv_factory(node, scale=0.45, rect=METAL_SHEET):
+    def make(corners, axes):
+        return metal_window(node, corners, axes, scale, rect)(corners)
+    return make
+
+
+def apply_stone_moss(node, stone_mat, start_idx, end_idx, anchors):
+    """DeepWell-style vertex-color moss blending along the lower masonry corners."""
+    verts = node.parts[stone_mat][0]
+    moss_rgb = (0.34, 0.48, 0.24)
+    for i in range(start_idx, end_idx):
+        p, n, u, rgb, tw = verts[i]
+        if p[1] > 0.14 or p[1] < 0.025:
+            continue
+        best = 0.0
+        for ax, az, rad in anchors:
+            d = math.hypot(p[0] - ax, p[2] - az)
+            if d < rad:
+                h_fac = max(0.0, 1.0 - (p[1] - PLINTH_TOP) / 0.10)
+                k = ((1.0 - d / rad) ** 1.6) * h_fac * 0.72
+                if k > best:
+                    best = k
+        if best > 0.03:
+            verts[i] = (p, n, u, lerp3(rgb, moss_rgb, best), tw)
+
+
+# ---------------------------------------------------------------- Stargate (Wormhole)
+
+def build_gate_plinth(node, f):
+    """Beveled cut-flagstone foundation dais + stepped side cradle piers + approach ramp."""
+    stone, metal, wood, tread_wood, accent = (
+        f["stone"], f["metal"], f["wood"], f["tread_wood"], f["accent"]
+    )
+    rng = node.rng
+    su = stone_uv_factory(node, 0.58)
+    mu = metal_uv_factory(node, 0.55, METAL_PLAIN)
+
+    # Dark mortar bed and sunken perimeter skirt (no coplanar ground face)
+    node.tint = f["plinth_tint"]
+    node.quad((-HALF, PLINTH_BED, -HALF), (HALF, PLINTH_BED, -HALF),
+              (HALF, PLINTH_BED, HALF), (-HALF, PLINTH_BED, HALF),
+              stone, STONE_TEXEL, 0.36, out=UP)
+    skirt_y = PLINTH_TOP - PLINTH_BEVEL
+    for corners, out, axes, shade in (
+            ([(-HALF, PLINTH_SINK, -HALF), (HALF, PLINTH_SINK, -HALF),
+              (HALF, skirt_y, -HALF), (-HALF, skirt_y, -HALF)], (0, 0, -1), (X, Y), 0.72),
+            ([(-HALF, PLINTH_SINK, HALF), (HALF, PLINTH_SINK, HALF),
+              (HALF, skirt_y, HALF), (-HALF, skirt_y, HALF)], (0, 0, 1), (X, Y), 0.62),
+            ([(-HALF, PLINTH_SINK, -HALF), (-HALF, PLINTH_SINK, HALF),
+              (-HALF, skirt_y, HALF), (-HALF, skirt_y, -HALF)], (-1, 0, 0), (Z, Y), 0.68),
+            ([(HALF, PLINTH_SINK, -HALF), (HALF, PLINTH_SINK, HALF),
+              (HALF, skirt_y, HALF), (HALF, skirt_y, -HALF)], (1, 0, 0), (Z, Y), 0.68)):
+        node.face(corners, stone, stone_window(node, corners, axes)(corners), shade, out=out)
+
+    moss_start = len(node.parts[stone][0])
+
+    # Cut flagstone border courses on left, right, front corners, back corners
+    joint = 0.008
+    z_marks = (-HALF, -0.24, 0.0, 0.24, HALF)
+    for sx in (-1.0, 1.0):
+        xa = (0.245 + joint) if sx > 0 else (-HALF + joint)
+        xb = (HALF - joint) if sx > 0 else (-0.245 - joint)
+        for k in range(len(z_marks) - 1):
+            za, zb = z_marks[k] + joint, z_marks[k + 1] - joint
+            beveled_box(node, xa, xb, PLINTH_BED - 0.004, PLINTH_TOP, za, zb,
+                        PLINTH_BEVEL, stone, su, stone_tone(rng, 0.76, 1.00, 0.05))
+
+    # Front & back threshold stones under the ramp ends
+    for za, zb in ((-HALF + joint, -0.35), (0.35, HALF - joint)):
+        beveled_box(node, -0.24 + joint, 0.24 - joint, PLINTH_BED - 0.004, PLINTH_TOP,
+                    za, zb, PLINTH_BEVEL * 0.8, stone, su, stone_tone(rng, 0.82, 0.96, 0.03))
+
+    # Heavy stepped stone cradle piers hugging the lower left & right flanks of the Stargate
+    node.tint = f["cradle_tint"]
+    for sx in (-1.0, 1.0):
+        x0, x1 = (0.225, 0.455) if sx > 0 else (-0.455, -0.225)
+        beveled_box(node, x0, x1, PLINTH_TOP - 0.006, 0.142, -0.172, 0.172,
+                    0.015, stone, su, stone_tone(rng, 0.84, 0.96, 0.03))
+        ux0, ux1 = (0.245, 0.425) if sx > 0 else (-0.425, -0.245)
+        beveled_box(node, ux0, ux1, 0.132, CRADLE_TOP_Y, -CRADLE_Z, CRADLE_Z,
+                    0.017, stone, su, stone_tone(rng, 0.88, 1.00, 0.03))
+        # Forged metal locking collar plate crowning each cradle pier
+        node.tint = f["lug_tint"]
+        cx0, cx1 = (0.255, 0.405) if sx > 0 else (-0.405, -0.255)
+        beveled_box(node, cx0, cx1, CRADLE_TOP_Y - 0.008, CRADLE_TOP_Y + 0.020,
+                    -0.098, 0.098, 0.008, metal, mu, 0.95)
+        # Side buttress cheek walls flanking front approach and rear exit
+        node.tint = f["cradle_tint"]
+        wx0, wx1 = (RAMP_W_HALF - 0.01, RAMP_W_HALF + 0.070) if sx > 0 else (-RAMP_W_HALF - 0.070, -RAMP_W_HALF + 0.01)
+        beveled_box(node, wx0, wx1, PLINTH_TOP - 0.006, 0.118, -0.455, -0.162,
+                    0.012, stone, su, stone_tone(rng, 0.82, 0.94, 0.03))
+        beveled_box(node, wx0, wx1, PLINTH_TOP - 0.006, 0.102, 0.162, 0.440,
+                    0.012, stone, su, stone_tone(rng, 0.78, 0.90, 0.03))
+
+    # Central stone threshold saddle directly beneath the event horizon bore
+    node.tint = f["cradle_tint"]
+    beveled_box(node, -RAMP_W_HALF, RAMP_W_HALF, PLINTH_TOP - 0.006, RAMP_TOP_Y,
+                -0.140, 0.140, 0.010, stone, su, stone_tone(rng, 0.86, 0.94, 0.02))
+
+    moss_end = len(node.parts[stone][0])
+    if f["moss"]:
+        apply_stone_moss(node, stone, moss_start, moss_end, (
+            (-0.42, -0.22, 0.22), (0.43, -0.19, 0.20),
+            (-0.41, 0.23, 0.21), (0.40, 0.24, 0.19),
+        ))
+
+    # Stepped front walk-in ramp (-z) and rear exit steps (+z)
+    steps_front = (
+        (-0.465, -0.355, 0.074),
+        (-0.355, -0.245, 0.114),
+        (-0.245, -0.135, 0.152),
+    )
+    steps_back = (
+        (0.135, 0.255, 0.142),
+        (0.255, 0.370, 0.096),
+        (0.370, 0.465, 0.058),
+    )
+    if f["round_posts"]:
+        # Folktails: warm light-brown plank treads over darker brown risers for crisp step readability
+        node.tint = (1.0, 1.0, 1.0)
+        for za, zb, yt in steps_front + steps_back:
+            # Dark timber riser box
+            beveled_box(node, -RAMP_W_HALF + 0.010, RAMP_W_HALF - 0.010,
+                        PLINTH_TOP - 0.005, yt - 0.014, za + 0.004, zb - 0.002, 0.003, wood,
+                        lambda cs, axes: uv_fit(cs, WOOD_GRAIN_TILES[0], axes[0], axes[1]), 0.85)
+            # Lighter warm tread plank overhanging slightly
+            beveled_box(node, -RAMP_W_HALF + 0.005, RAMP_W_HALF - 0.005,
+                        yt - 0.018, yt, za, zb, 0.005, tread_wood,
+                        lambda cs, axes: uv_fit(cs, WOOD_GRAIN_TILES[rng.randrange(len(WOOD_GRAIN_TILES))], axes[0], axes[1]),
+                        rng.uniform(0.92, 1.02))
+        # Center threshold plank deck strip
+        beveled_box(node, -RAMP_W_HALF + 0.012, RAMP_W_HALF - 0.012,
+                    RAMP_TOP_Y - 0.010, RAMP_TOP_Y + 0.010, -0.120, 0.120, 0.005, tread_wood,
+                    lambda cs, axes: uv_fit(cs, WOOD_GRAIN_TILES[2], axes[0], axes[1]), 0.98)
+    else:
+        # IronTeeth: symmetrically plated forged steel steps + indigo cradle accents
+        node.tint = f["medallion_tint"]
+        for za, zb, yt in steps_front + steps_back:
+            beveled_box(node, -RAMP_W_HALF + 0.006, RAMP_W_HALF - 0.006,
+                        PLINTH_TOP - 0.005, yt, za, zb, 0.007, metal,
+                        lambda cs, axes: uv_fit(cs, METAL_TILE_ONE, axes[0], axes[1]),
+                        rng.uniform(0.88, 0.98))
+        # Center steel grating threshold plate
+        beveled_box(node, -RAMP_W_HALF + 0.012, RAMP_W_HALF - 0.012,
+                    RAMP_TOP_Y - 0.010, RAMP_TOP_Y + 0.010, -0.120, 0.120, 0.005, metal,
+                    lambda cs, axes: uv_fit(cs, METAL_TILE_ONE, axes[0], axes[1]), 0.94)
+        # Indigo accent fascia strips along the cradle flanks
+        node.tint = (1.0, 1.0, 1.0)
+        for sx in (-1.0, 1.0):
+            ax0, ax1 = (0.422, 0.450) if sx > 0 else (-0.450, -0.422)
+            beveled_box(node, ax0, ax1, 0.136, 0.205, -0.110, 0.110, 0.005, accent,
+                        lambda cs, axes: uv_fit(cs, WOOD_GRAIN_TILES[1], axes[0], axes[1]), 0.98)
+
+    # Sturdy low entrance bollards and handrails flanking the front approach only (-z)
+    node.tint = (1.0, 1.0, 1.0)
+    post_x = RAMP_W_HALF + 0.036
+    z_lo, z_hi = -0.425, -0.185
+    y_lo_base, y_lo_top = 0.105, 0.285
+    y_hi_base, y_hi_top = 0.110, 0.355
+    for sx in (-1.0, 1.0):
+        px = sx * post_x
+        if f["round_posts"]:
+            prism(node, (px, y_lo_base, z_lo), (0.0, y_lo_top - y_lo_base, 0.0),
+                  0.024, 6, wood, WOOD_GRAIN_TILES[0], tone=0.94, tone_end=1.02,
+                  caps=("end",), cap_style="log", tiles=WOOD_GRAIN_TILES)
+            prism(node, (px, y_hi_base, z_hi), (0.0, y_hi_top - y_hi_base, 0.0),
+                  0.025, 6, wood, WOOD_GRAIN_TILES[0], tone=0.94, tone_end=1.02,
+                  caps=("end",), cap_style="log", tiles=WOOD_GRAIN_TILES)
+            beam(node, (px, y_lo_top - 0.026, z_lo), (px, y_hi_top - 0.026, z_hi),
+                 X, 0.015, 0.019, wood, WOOD_GRAIN_TILES[2], tone=0.98, tiles=WOOD_GRAIN_TILES)
+            beam(node, (px, y_hi_top - 0.026, z_hi), (px, y_hi_top - 0.026, -0.068),
+                 X, 0.015, 0.019, wood, WOOD_GRAIN_TILES[3], tone=0.98, tiles=WOOD_GRAIN_TILES)
+            node.tint = f["lug_tint"]
+            prism(node, (px, y_lo_top - 0.052, z_lo), (0.0, 0.020, 0.0),
+                  0.027, 6, metal, METAL_PLAIN, tone=0.95)
+            node.tint = (1.0, 1.0, 1.0)
+        else:
+            node.tint = f["lug_tint"]
+            beam(node, (px, y_lo_base, z_lo), (px, y_lo_top, z_lo),
+                 X, 0.021, 0.021, metal, METAL_PLAIN, tone=0.92)
+            beam(node, (px, y_hi_base, z_hi), (px, y_hi_top, z_hi),
+                 X, 0.022, 0.022, metal, METAL_PLAIN, tone=0.92)
+            node.tint = (1.0, 1.0, 1.0)
+            beam(node, (px, y_lo_top - 0.022, z_lo), (px, y_hi_top - 0.022, z_hi),
+                 X, 0.014, 0.019, accent, WOOD_GRAIN_TILES[0], tone=1.0, tiles=WOOD_GRAIN_TILES)
+            beam(node, (px, y_hi_top - 0.022, z_hi), (px, y_hi_top - 0.022, -0.068),
+                 X, 0.014, 0.019, accent, WOOD_GRAIN_TILES[1], tone=1.0, tiles=WOOD_GRAIN_TILES)
+    node.tint = (1.0, 1.0, 1.0)
+
+
+def build_stargate_ring(node, f):
+    """Layered beveled Stargate ring: outer naquadah chassis, dark groove, 36-block glyph track."""
+    metal = f["metal"]
+    rng = node.rng
+
+    ro = GATE_R_OUT
+    roc = ro - GATE_CHAMFER_R
+    rt_o = GATE_R_TRACK_OUT
+    rt_i = GATE_R_TRACK_IN
+    ri = GATE_R_IN
+    ric = ri + 0.009
+
+    zo = GATE_HALF_Z
+    zoc = zo - GATE_CHAMFER_Z
+    zg = GATE_GROOVE_Z
+    zy = GATE_GLYPH_Z
+    zic = zy - 0.009
+
+    # 12-vertex cross-section profile (r, z, zone_tag) in CCW order
+    profile = [
+        (ro, -zoc, "outer"),
+        (ro, zoc, "outer"),
+        (roc, zo, "outer"),
+        (rt_o, zo, "outer"),
+        (rt_o, zg, "groove"),
+        (rt_i, zy, "glyph"),
+        (ric, zy, "glyph"),
+        (ri, zic, "bore"),
+        (ri, -zic, "bore"),
+        (ric, -zy, "glyph"),
+        (rt_i, -zy, "glyph"),
+        (rt_o, -zg, "groove"),
+        (rt_o, -zo, "outer"),
+        (roc, -zo, "outer"),
+    ]
+    n_prof = len(profile)
+
+    for s in range(GATE_SEG):
+        a0 = math.tau * s / GATE_SEG
+        a1 = math.tau * (s + 1) / GATE_SEG
+        am = 0.5 * (a0 + a1)
+        ca, sa = math.cos(am), math.sin(am)
+        radial = (ca, sa, 0.0)
+        tang = (-sa, ca, 0.0)
+
+        seg_var_outer = rng.uniform(0.90, 1.04)
+        # Stronger alternating contrast on the 36 inner glyph blocks so the dial ring pops
+        seg_var_glyph = rng.uniform(0.98, 1.10) if (s % 2 == 0) else rng.uniform(0.76, 0.86)
+        slat_rect = METAL_SLATS[s % len(METAL_SLATS)]
+
+        for p_idx in range(n_prof):
+            r0, z0, tag0 = profile[p_idx]
+            r1, z1, tag1 = profile[(p_idx + 1) % n_prof]
+            dr, dz = r1 - r0, z1 - z0
+            nr, nz = dz, -dr
+            nlen = math.hypot(nr, nz) or 1.0
+            nr, nz = nr / nlen, nz / nlen
+            out_dir = (nr * ca, nr * sa, nz)
+
+            corners = [
+                polar_xy(r0, a0, z0),
+                polar_xy(r0, a1, z0),
+                polar_xy(r1, a1, z1),
+                polar_xy(r1, a0, z1),
+            ]
+
+            zone = tag0 if tag0 == tag1 else (
+                "groove" if "groove" in (tag0, tag1)
+                else ("bore" if "bore" in (tag0, tag1) else tag0)
+            )
+            if zone == "groove":
+                node.tint = f["chevron_tint"]
+                uv = uv_fit(corners, METAL_PLAIN, tang, Z if abs(dz) > abs(dr) else radial)
+                shade = 0.46
+            elif zone == "glyph":
+                node.tint = f["glyph_tint"]
+                uv = uv_fit(corners, slat_rect, tang, radial)
+                shade = seg_var_glyph * under_factor(out_dir, 0.72)
+            elif zone == "bore":
+                node.tint = f["chevron_tint"]
+                uv = uv_fit(corners, METAL_PLAIN, tang, Z)
+                shade = 0.58 * under_factor(out_dir, 0.70)
+            else:
+                node.tint = f["gate_tint"]
+                chamfer_boost = 1.08 if (abs(dr) > 1e-4 and abs(dz) > 1e-4) else 1.0
+                uv = uv_fit(corners, METAL_PLAIN, tang, Z if abs(dz) > abs(dr) else radial)
+                shade = seg_var_outer * chamfer_boost * under_factor(out_dir, 0.66)
+
+            node.face(corners, metal, uv, shade, out=out_dir)
+
+    node.tint = (1.0, 1.0, 1.0)
+
+
+def build_chevrons(node, f):
+    """Seven proud sculpted SG-1 chevrons with sleek rim-hugging hoods and inverted-V amber cores."""
+    metal, stone = f["metal"], f["stone"]
+    for k in VISIBLE_CHEVRONS:
+        angle = math.pi / 2.0 - k * math.tau / CHEVRON_COUNT
+        is_top = (k == 0)
+        ca, sa = math.cos(angle), math.sin(angle)
+        rad = (ca, sa, 0.0)
+        tang = (-sa, ca, 0.0)
+
+        def pt(r, t_off, z):
+            return (r * ca + t_off * tang[0],
+                    GATE_CY + r * sa + t_off * tang[1],
+                    z)
+
+        # Sleek, wide-shouldered SG-1 chevron clasp hugging the outer rim
+        r_out = GATE_R_TOP_CHEV_OUT if is_top else GATE_R_CHEV_OUT
+        r_sh = GATE_R_OUT - 0.008
+        r_tip = GATE_R_TRACK_IN - 0.016
+        w_top = 0.056 if is_top else 0.048
+        w_sh = 0.072 if is_top else 0.064
+        w_tip = 0.022 if is_top else 0.019
+        z_outer = GATE_HALF_Z + 0.014
+        z_bevel = GATE_HALF_Z + 0.003
+
+        node.tint = f["chevron_tint"]
+        hood_rect = METAL_PLAIN
+
+        for sz in (-1.0, 1.0):
+            zf = sz * z_outer
+            zb = sz * z_bevel
+            z_out_dir = (0.0, 0.0, sz)
+            # 6-point tapered SG-1 chevron shield: angled outer cap -> wide shoulders -> inward V-tip
+            face_pts = [
+                pt(r_out - 0.006, -w_top * 0.86, zf),
+                pt(r_out - 0.006, w_top * 0.86, zf),
+                pt(r_sh, w_sh * 0.86, zf),
+                pt(r_tip, w_tip * 0.84, zf),
+                pt(r_tip, -w_tip * 0.84, zf),
+                pt(r_sh, -w_sh * 0.86, zf),
+            ]
+            node.face(face_pts, metal, uv_fit(face_pts, hood_rect, tang, rad),
+                      1.02 * under_factor(z_out_dir, 0.82), out=z_out_dir)
+
+            skirt_pairs = [
+                (pt(r_out - 0.006, -w_top * 0.86, zf), pt(r_out - 0.006, w_top * 0.86, zf),
+                 pt(r_out, w_top, zb), pt(r_out, -w_top, zb), rad, 1.08),
+                (pt(r_out - 0.006, w_top * 0.86, zf), pt(r_sh, w_sh * 0.86, zf),
+                 pt(r_sh, w_sh, zb), pt(r_out, w_top, zb), add(tang, mul(rad, 0.5)), 0.94),
+                (pt(r_sh, w_sh * 0.86, zf), pt(r_tip, w_tip * 0.84, zf),
+                 pt(r_tip - 0.004, w_tip, zb), pt(r_sh, w_sh, zb), add(tang, mul(rad, -0.5)), 0.86),
+                (pt(r_tip, w_tip * 0.84, zf), pt(r_tip, -w_tip * 0.84, zf),
+                 pt(r_tip - 0.004, -w_tip, zb), pt(r_tip - 0.004, w_tip, zb), mul(rad, -1.0), 0.72),
+                (pt(r_tip, -w_tip * 0.84, zf), pt(r_sh, -w_sh * 0.86, zf),
+                 pt(r_sh, -w_sh, zb), pt(r_tip - 0.004, -w_tip, zb), add(mul(tang, -1.0), mul(rad, -0.5)), 0.86),
+                (pt(r_sh, -w_sh * 0.86, zf), pt(r_out - 0.006, -w_top * 0.86, zf),
+                 pt(r_out, -w_top, zb), pt(r_sh, -w_sh, zb), add(mul(tang, -1.0), mul(rad, 0.5)), 0.94),
+            ]
+            for p0, p1, p2, p3, odir, sh in skirt_pairs:
+                node.quad(p0, p1, p2, p3, metal,
+                          uv_fit([p0, p1, p2, p3], hood_rect, tang, Z),
+                          sh * under_factor(odir, 0.65), out=odir)
+
+        # Outer cap & shoulder bridges across the rim
+        for p0, p1, p2, p3, odir, sh in (
+                (pt(r_out, -w_top, -z_bevel), pt(r_out, w_top, -z_bevel),
+                 pt(r_out, w_top, z_bevel), pt(r_out, -w_top, z_bevel), rad, 1.06),
+                (pt(r_out, w_top, -z_bevel), pt(r_sh, w_sh, -z_bevel),
+                 pt(r_sh, w_sh, z_bevel), pt(r_out, w_top, z_bevel), add(tang, mul(rad, 0.5)), 0.90),
+                (pt(r_sh, -w_sh, -z_bevel), pt(r_out, -w_top, -z_bevel),
+                 pt(r_out, -w_top, z_bevel), pt(r_sh, -w_sh, z_bevel), add(mul(tang, -1.0), mul(rad, 0.5)), 0.90)):
+            node.quad(p0, p1, p2, p3, metal, uv_fit([p0, p1, p2, p3], hood_rect, tang, Z),
+                      sh * under_factor(odir, 0.65), out=odir)
+
+        # Iconic Stargate inverted-V / chevron-arrow glowing amber lock core on both faces
+        node.tint = f["chevron_glow"]
+        r_v_out = r_sh + 0.006
+        r_v_mid = r_sh - 0.018
+        r_v_in = r_tip + 0.012
+        w_v_arm = w_sh * 0.56
+        w_v_in = w_sh * 0.28
+        for sz in (-1.0, 1.0):
+            zg = sz * (z_outer + 0.004)
+            z_out_dir = (0.0, 0.0, sz)
+            # Two angled V-wings meeting at the inward-pointing chevron tip
+            tip_out = pt(r_v_mid, 0.0, zg)
+            tip_in = pt(r_v_in, 0.0, zg)
+            for st in (-1.0, 1.0):
+                wing_o = pt(r_v_out, st * w_v_arm, zg)
+                wing_i = pt(r_v_out - 0.022, st * w_v_in, zg)
+                sh = 1.12 if st < 0 else 1.02
+                node.face([tip_out, wing_o, wing_i, tip_in], stone, PLASTER_UV, sh, out=z_out_dir)
+
+    node.tint = (1.0, 1.0, 1.0)
+
+
+def build_horizon_disc(node, f):
+    """Sculpted double-sided low-poly liquid Stargate puddle with gentle wave facets and caustic shading."""
+    mat = f["horizon"]
+    segs = HORIZON_SEG
+    rad_fracs = (0.0, 0.24, 0.48, 0.74, 1.00)
+
+    def surf(rf, angle):
+        # Gentle organic multi-harmonic water surface undulation + tranquil radial luminance
+        if rf < 1e-6:
+            return 0.0065, 1.24
+        edge_damp = math.sin(math.pi * min(1.0, rf))
+        wave = (0.50 * math.sin(3.0 * angle + 2.4 * rf)
+                + 0.32 * math.cos(5.0 * angle - 3.1 * rf + 0.7)
+                + 0.18 * math.sin(2.0 * angle + 5.0 * rf + 1.4))
+        z = 0.0035 + 0.0038 * edge_damp + 0.0026 * edge_damp * wave
+        base_tone = lerp(1.22, 0.66, rf ** 1.25)
+        caustic = 0.12 * edge_damp * wave
+        return z, max(0.54, min(1.34, base_tone + caustic))
+
+    for sz in (1.0, -1.0):
+        out = (0.0, 0.0, sz)
+        z0, t0 = surf(0.0, 0.0)
+        p_center = (0.0, 0.0, sz * z0)
+        # Inner fan around the puddle center
+        rf1 = rad_fracs[1]
+        r1 = HORIZON_R * rf1
+        for k in range(segs):
+            a0 = math.tau * k / segs
+            a1 = math.tau * (k + 1) / segs
+            z_a, t_a = surf(rf1, a0)
+            z_b, t_b = surf(rf1, a1)
+            p1 = (r1 * math.cos(a0), r1 * math.sin(a0), sz * z_a)
+            p2 = (r1 * math.cos(a1), r1 * math.sin(a1), sz * z_b)
+            node.face([p_center, p1, p2], mat, PLASTER_UV, [t0, t_a, t_b], out=out)
+        # Concentric faceted liquid-water rings (split into two triangles per cell for organic facet glints)
+        for idx in range(1, len(rad_fracs) - 1):
+            rfa, rfb = rad_fracs[idx], rad_fracs[idx + 1]
+            ra, rb = HORIZON_R * rfa, HORIZON_R * rfb
+            for k in range(segs):
+                a0 = math.tau * k / segs
+                a1 = math.tau * (k + 1) / segs
+                c0, s0, c1, s1 = math.cos(a0), math.sin(a0), math.cos(a1), math.sin(a1)
+                za0, ta0 = surf(rfa, a0)
+                za1, ta1 = surf(rfa, a1)
+                zb0, tb0 = surf(rfb, a0)
+                zb1, tb1 = surf(rfb, a1)
+                p00 = (ra * c0, ra * s0, sz * za0)
+                p01 = (ra * c1, ra * s1, sz * za1)
+                p11 = (rb * c1, rb * s1, sz * zb1)
+                p10 = (rb * c0, rb * s0, sz * zb0)
+                if (k + idx) % 2 == 0:
+                    node.face([p00, p01, p11], mat, PLASTER_UV, [ta0, ta1, tb1], out=out)
+                    node.face([p00, p11, p10], mat, PLASTER_UV, [ta0, tb1, tb0], out=out)
+                else:
+                    node.face([p00, p01, p10], mat, PLASTER_UV, [ta0, ta1, tb0], out=out)
+                    node.face([p01, p11, p10], mat, PLASTER_UV, [ta1, tb1, tb0], out=out)
+
+
+def build_horizon_shimmer(node, f, glints, z_base=0.0105, z_peak=0.0130):
+    """Soft, low-contrast organic water-caustic glints floating cleanly above Horizon."""
+    mat = f["horizon"]
+    for sz in (1.0, -1.0):
+        z_edge = sz * z_base
+        z_hi = sz * z_peak
+        out = (0.0, 0.0, sz)
+        for rc, hw, deg0, span_deg, segs, peak in glints:
+            a_start = math.radians(deg0)
+            a_span = math.radians(span_deg)
+            for s in range(segs):
+                u0, u1 = s / segs, (s + 1) / segs
+                e0 = math.sin(math.pi * u0)
+                e1 = math.sin(math.pi * u1)
+                a0 = a_start + a_span * u0
+                a1 = a_start + a_span * u1
+                r_mid0 = HORIZON_R * (rc + 0.024 * math.sin(2.5 * a0))
+                r_mid1 = HORIZON_R * (rc + 0.024 * math.sin(2.5 * a1))
+                w0 = HORIZON_R * hw * (0.18 + 0.82 * e0)
+                w1 = HORIZON_R * hw * (0.18 + 0.82 * e1)
+                c0, s0, c1, s1 = math.cos(a0), math.sin(a0), math.cos(a1), math.sin(a1)
+                t0 = peak * (0.64 + 0.36 * e0)
+                t1 = peak * (0.64 + 0.36 * e1)
+                pi0 = ((r_mid0 - w0) * c0, (r_mid0 - w0) * s0, z_edge)
+                pm0 = (r_mid0 * c0, r_mid0 * s0, z_hi)
+                po0 = ((r_mid0 + w0) * c0, (r_mid0 + w0) * s0, z_edge)
+                pi1 = ((r_mid1 - w1) * c1, (r_mid1 - w1) * s1, z_edge)
+                pm1 = (r_mid1 * c1, r_mid1 * s1, z_hi)
+                po1 = ((r_mid1 + w1) * c1, (r_mid1 + w1) * s1, z_edge)
+                node.face([pi0, pi1, pm1, pm0], mat, PLASTER_UV, [t0 * 0.70, t1 * 0.70, t1, t0], out=out)
+                node.face([pm0, pm1, po1, po0], mat, PLASTER_UV, [t0, t1, t1 * 0.70, t0 * 0.70], out=out)
+
+
+SHIMMER_A_GLINTS = (
+    (0.26, 0.048, 12.0, 96.0, 7, 1.08),
+    (0.32, 0.042, 188.0, 102.0, 7, 1.04),
+    (0.56, 0.038, 60.0, 82.0, 7, 0.98),
+    (0.60, 0.038, 222.0, 88.0, 7, 0.96),
+    (0.80, 0.026, 130.0, 66.0, 6, 0.88),
+)
+
+SHIMMER_B_GLINTS = (
+    (0.38, 0.042, 105.0, 88.0, 7, 1.02),
+    (0.42, 0.040, 280.0, 92.0, 7, 1.00),
+    (0.66, 0.035, 340.0, 78.0, 7, 0.94),
+    (0.68, 0.034, 152.0, 76.0, 7, 0.92),
+    (0.82, 0.024, 290.0, 64.0, 6, 0.84),
+)
+
+
+def build_water_ripple_wave(node, f, r_center=0.285, half_w=0.032, crest_z=0.030, segs=32):
+    """Sculpted 3D liquid ripple wave: dark inner trough -> bright sharp crest -> dark outer trough."""
+    mat = f["horizon"]
+    # 5-point sinusoidal cross section (r_offset_frac, z, vertex_tone)
+    # Dark valleys flanking a bright raised crest make it read unmistakably as a water ripple.
+    prof = (
+        (-1.00, 0.004, 0.42),
+        (-0.48, 0.011, 0.62),
+        (0.00, crest_z, 1.48),
+        (0.46, 0.013, 0.66),
+        (1.00, 0.004, 0.40),
+    )
+    for sz in (1.0, -1.0):
+        out = (0.0, 0.0, sz)
+        for p_i in range(len(prof) - 1):
+            oa, za, ta = prof[p_i]
+            ob, zb, tb = prof[p_i + 1]
+            ra = max(0.01, r_center + oa * half_w)
+            rb = max(0.01, r_center + ob * half_w)
+            for k in range(segs):
+                a0 = math.tau * k / segs
+                a1 = math.tau * (k + 1) / segs
+                c0, s0, c1, s1 = math.cos(a0), math.sin(a0), math.cos(a1), math.sin(a1)
+                # Gentle angular highlight variation around the ripple circumference
+                g0 = 1.0 + 0.08 * math.sin(3.0 * a0 + 0.6)
+                g1 = 1.0 + 0.08 * math.sin(3.0 * a1 + 0.6)
+                pts = [
+                    (ra * c0, ra * s0, sz * za),
+                    (ra * c1, ra * s1, sz * za),
+                    (rb * c1, rb * s1, sz * zb),
+                    (rb * c0, rb * s0, sz * zb),
+                ]
+                node.face(pts, mat, PLASTER_UV, [ta * g0, ta * g1, tb * g1, tb * g0], out=out)
+
+
+# ---------------------------------------------------------------- Ring Platform
+
+def build_ring_platform(node, f):
+    """Ceremonial Stargate transport-ring floor dais set cleanly into the DirtPath tile."""
+    stone, metal, accent = f["stone"], f["metal"], f["accent"]
+    rng = node.rng
+    su = stone_uv_factory(node, 0.52)
+
+    # Sunken dark foundation skirt tucked INSIDE PLATFORM_R_OUT so zero stray edge pokes out
+    node.tint = f["plinth_tint"]
+    y_bed = PLATFORM_H_TRENCH
+    r_skirt = PLATFORM_R_OUT - 0.005
+    for k in range(PLATFORM_SEG):
+        a0 = math.tau * k / PLATFORM_SEG
+        a1 = math.tau * (k + 1) / PLATFORM_SEG
+        out_r = polar_xz(1.0, 0.5 * (a0 + a1))
+        wall = [polar_xz(r_skirt, a0, PLATFORM_SINK),
+                polar_xz(r_skirt, a1, PLATFORM_SINK),
+                polar_xz(r_skirt, a1, y_bed),
+                polar_xz(r_skirt, a0, y_bed)]
+        node.face(wall, stone, STONE_TEXEL, 0.48, out=out_r)
+
+    # 16 tight-jointed beveled ceremonial border stones around the outer collar
+    n_stones = 16
+    joint_a = 0.009
+    c = 0.011
+    y0, y1 = y_bed - 0.006, PLATFORM_H_RIM
+    r_in, r_out = PLATFORM_R_TRENCH_OUT, PLATFORM_R_OUT
+    for k in range(n_stones):
+        a0 = math.tau * k / n_stones + joint_a
+        a1 = math.tau * (k + 1) / n_stones - joint_a
+        am = 0.5 * (a0 + a1)
+        out_r = polar_xz(1.0, am)
+        tone = stone_tone(rng, 0.78, 1.02, 0.04)
+        top = [polar_xz(r_in + c, a0, y1), polar_xz(r_in + c, a1, y1),
+               polar_xz(r_out - c, a1, y1), polar_xz(r_out - c, a0, y1)]
+        node.face(top, stone, su(top, (X, Z)), tone, out=UP)
+        o_cham = [polar_xz(r_out - c, a0, y1), polar_xz(r_out - c, a1, y1),
+                  polar_xz(r_out, a1, y1 - c), polar_xz(r_out, a0, y1 - c)]
+        node.face(o_cham, stone, su(o_cham, (X, Z)), mul(tone, 0.94), out=add(out_r, UP))
+        o_wall = [polar_xz(r_out, a0, y0), polar_xz(r_out, a1, y0),
+                  polar_xz(r_out, a1, y1 - c), polar_xz(r_out, a0, y1 - c)]
+        node.face(o_wall, stone, su(o_wall, (X, Y)), mul(tone, 0.78), out=out_r)
+        i_cham = [polar_xz(r_in, a0, y1 - c), polar_xz(r_in, a1, y1 - c),
+                  polar_xz(r_in + c, a1, y1), polar_xz(r_in + c, a0, y1)]
+        node.face(i_cham, stone, su(i_cham, (X, Z)), mul(tone, 0.80), out=add(mul(out_r, -1.0), UP))
+        i_wall = [polar_xz(r_in, a0, y0), polar_xz(r_in, a1, y0),
+                  polar_xz(r_in, a1, y1 - c), polar_xz(r_in, a0, y1 - c)]
+        node.face(i_wall, stone, su(i_wall, (X, Y)), mul(tone, 0.56), out=mul(out_r, -1.0))
+        for a, sgn in ((a0, -1.0), (a1, 1.0)):
+            tang_out = (-sgn * math.sin(a), 0.0, sgn * math.cos(a))
+            end_pts = [polar_xz(r_in, a, y0), polar_xz(r_out, a, y0),
+                       polar_xz(r_out, a, y1 - c), polar_xz(r_out - c, a, y1),
+                       polar_xz(r_in + c, a, y1), polar_xz(r_in, a, y1 - c)]
+            node.face(end_pts, stone, su(end_pts, (X, Y)), mul(tone, 0.70), out=tang_out)
+
+    # Dark recessed concentric stow trench + visible top edge of the stowed metallic ring
+    node.tint = f["chevron_tint"]
+    for k in range(PLATFORM_SEG):
+        a0 = math.tau * k / PLATFORM_SEG
+        a1 = math.tau * (k + 1) / PLATFORM_SEG
+        pts = [polar_xz(PLATFORM_R_TRENCH_IN - 0.004, a0, PLATFORM_H_TRENCH),
+               polar_xz(PLATFORM_R_TRENCH_IN - 0.004, a1, PLATFORM_H_TRENCH),
+               polar_xz(PLATFORM_R_TRENCH_OUT + 0.004, a1, PLATFORM_H_TRENCH),
+               polar_xz(PLATFORM_R_TRENCH_OUT + 0.004, a0, PLATFORM_H_TRENCH)]
+        node.face(pts, metal, uv_fit(pts, METAL_PLAIN, X, Z), 0.38, out=UP)
+
+    # Flush stowed metallic transport-ring crown peeking cleanly inside the dark trench
+    node.tint = f["stowed_tint"]
+    rs_in, rs_out = 0.354, 0.394
+    ys_top = PLATFORM_H_TRENCH + 0.009
+    for k in range(PLATFORM_SEG):
+        a0 = math.tau * k / PLATFORM_SEG
+        a1 = math.tau * (k + 1) / PLATFORM_SEG
+        out_r = polar_xz(1.0, 0.5 * (a0 + a1))
+        top = [polar_xz(rs_in, a0, ys_top), polar_xz(rs_in, a1, ys_top),
+               polar_xz(rs_out, a1, ys_top), polar_xz(rs_out, a0, ys_top)]
+        sh = 0.96 if (k % 2 == 0) else 0.88
+        node.face(top, metal, uv_fit(top, METAL_SLATS[k % len(METAL_SLATS)], X, Z), sh, out=UP)
+        ow = [polar_xz(rs_out, a0, PLATFORM_H_TRENCH), polar_xz(rs_out, a1, PLATFORM_H_TRENCH),
+              polar_xz(rs_out, a1, ys_top), polar_xz(rs_out, a0, ys_top)]
+        node.face(ow, metal, uv_fit(ow, METAL_PLAIN, X, Y), 0.68, out=out_r)
+        iw = [polar_xz(rs_in, a0, PLATFORM_H_TRENCH), polar_xz(rs_in, a1, PLATFORM_H_TRENCH),
+              polar_xz(rs_in, a1, ys_top), polar_xz(rs_in, a0, ys_top)]
+        node.face(iw, metal, uv_fit(iw, METAL_PLAIN, X, Y), 0.64, out=mul(out_r, -1.0))
+
+    # 4 diagonal beveled metal emitter anchor clasps with matching amber Stargate jewels
     for k in range(4):
-        idx.extend([center, top[k], top[(k + 1) % 4]])
-    bcenter = add((0.5, y0, 0.5), (0.0, -1.0, 0.0), (u0, v0))
-    bot = [add((x, y0, z), (0.0, -1.0, 0.0), (u0, v0)) for x, z in ring0]
-    for k in range(4):
-        idx.extend([bcenter, bot[(k + 1) % 4], bot[k]])
-    vol = 0.0
-    for t in range(0, len(idx), 3):
-        a, b, c = (verts[idx[t + j]] for j in range(3))
-        vol += (a[0] * (b[1] * c[2] - b[2] * c[1])
-                - a[1] * (b[0] * c[2] - b[2] * c[0])
-                + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0
-    assert vol > 0.0, "square_base winding inverted"
-    return verts, norms, uvs, [(idx, variant["plinth_material"])]
-
-
-def _radial(a: float) -> tuple[float, float, float]:
-    """Outward X-Z normal at circle angle a (matching _circle_point's
-    x = cos, z = -sin substitution)."""
-    return (math.cos(a), 0.0, -math.sin(a))
-
-
-def route_rings(variant: dict):
-    """The route indicator: five concentric pale annuli plus a center disc,
-    raised ROUTE_RING_RISE above the plate (feet pass over them). The
-    Stargate platform's inert inscription; RingNode activates the node only
-    while the route can carry someone. Geometry is local to the node (the
-    node sits at the plate's top center). Same proven winding as the plate:
-    fan-chirality triangles face up, profile-increasing walls face out."""
-    uv = PLASTER_UV
-    verts, norms, uvs, idx = [], [], [], []
-    seg = PLATFORM_SEG
-
-    def add(p, n):
-        verts.append(p); norms.append(n); uvs.append(uv)
-        return len(verts) - 1
-
-    def circle(r, y):
-        return [add(_circle_point(0.0, 0.0, r, math.tau * k / seg, y),
-                    (0.0, 1.0, 0.0)) for k in range(seg)]
-
-    def band(r0, r1):
-        ring0, ring1 = circle(r0, ROUTE_RING_RISE), circle(r1, ROUTE_RING_RISE)
-        for k in range(seg):
-            k2 = (k + 1) % seg
-            idx.extend([ring0[k], ring1[k], ring1[k2],
-                        ring0[k], ring1[k2], ring0[k2]])
-
-    def wall(r, y0, y1):
-        for k in range(seg):
-            k2 = (k + 1) % seg
-            base = len(verts)
-            for a in (math.tau * k / seg, math.tau * k2 / seg):
-                for y in (y0, y1):
-                    verts.append(_circle_point(0.0, 0.0, r, a, y))
-                    norms.append(_radial(a))
-                    uvs.append(uv)
-            idx.extend([base, base + 2, base + 3, base, base + 3, base + 1])
-
-    for radius in ROUTE_RING_RADII:
-        band(radius - ROUTE_RING_WIDTH / 2, radius + ROUTE_RING_WIDTH / 2)
-        wall(radius + ROUTE_RING_WIDTH / 2, 0.0, ROUTE_RING_RISE)
-    center = add((0.0, ROUTE_RING_RISE, 0.0), (0.0, 1.0, 0.0))
-    inner = circle(ROUTE_RING_CENTER_R, ROUTE_RING_RISE)
-    for k in range(seg):
-        k2 = (k + 1) % seg
-        idx.extend([center, inner[k], inner[k2]])
-    wall(ROUTE_RING_CENTER_R, 0.0, ROUTE_RING_RISE)
-    return verts, norms, uvs, [(idx, f"{HORIZON_MATERIAL}.{variant['faction']}")]
-
-
-def transport_ring(variant: dict):
-    """One torus of the sweep stack: the gate torus's outward winding
-    carries over via the same axis substitution _circle_point documents
-    (x = cos a, z = -sin a), which is a proper rotation of the gate's
-    frame. The torus rests against the node origin; the ring nodes sit at
-    their stacked slot heights (see the TR_ constants comment)."""
-    uv = PLASTER_UV
-    verts, norms, uvs, idx = [], [], [], []
-    yc = TR_MINOR_R
-    for i in range(TR_MAJOR_SEG):
-        a = math.tau * i / TR_MAJOR_SEG
+        a = math.pi / 4.0 + k * math.pi / 2.0
         ca, sa = math.cos(a), math.sin(a)
-        for j in range(TR_MINOR_SEG):
-            v = math.tau * j / TR_MINOR_SEG
-            cv, sv = math.cos(v), math.sin(v)
-            rho = TR_MAJOR_R + TR_MINOR_R * cv
-            verts.append((rho * ca, yc + TR_MINOR_R * sv, -rho * sa))
-            norms.append((ca * cv, sv, -sa * cv))
-            uvs.append(uv)
-    for i in range(TR_MAJOR_SEG):
-        i2 = (i + 1) % TR_MAJOR_SEG
-        for j in range(TR_MINOR_SEG):
-            j2 = (j + 1) % TR_MINOR_SEG
-            idx.extend([i * TR_MINOR_SEG + j,
-                        i2 * TR_MINOR_SEG + j,
-                        i2 * TR_MINOR_SEG + j2,
-                        i * TR_MINOR_SEG + j,
-                        i2 * TR_MINOR_SEG + j2,
-                        i * TR_MINOR_SEG + j2])
-    return verts, norms, uvs, [(idx, f"{HORIZON_MATERIAL}.{variant['faction']}")]
+        rad = (ca, 0.0, sa)
+        tang = (-sa, 0.0, ca)
+
+        def lp(r, t, y):
+            return (r * ca + t * tang[0], y, r * sa + t * tang[2])
+
+        node.tint = f["lug_tint"]
+        r0, r1 = PLATFORM_R_TRENCH_OUT - 0.008, 0.486
+        w0, w1 = 0.052, 0.068
+        yb, yt = PLATFORM_H_TRENCH - 0.006, PLATFORM_H_RIM + 0.012
+        top = [lp(r0 + 0.008, -w0 * 0.84, yt), lp(r0 + 0.008, w0 * 0.84, yt),
+               lp(r1 - 0.009, w1 * 0.82, yt), lp(r1 - 0.009, -w1 * 0.82, yt)]
+        node.face(top, metal, uv_fit(top, METAL_PLAIN, tang, rad), 1.04, out=UP)
+        base_ring = [lp(r0, -w0, yb), lp(r0, w0, yb), lp(r1, w1, yb), lp(r1, -w1, yb)]
+        outs = (mul(rad, -1.0), tang, rad, mul(tang, -1.0))
+        shades = (0.70, 0.86, 0.90, 0.84)
+        for j in range(4):
+            jn = (j + 1) % 4
+            side = [base_ring[j], top[j], top[jn], base_ring[jn]]
+            node.face(side, metal, uv_fit(side, METAL_PLAIN, tang, Y), shades[j], out=outs[j])
+
+        # Small chevron-amber emitter inlay on each corner clasp tying it to the Stargate family
+        node.tint = f["chevron_glow"]
+        rm = 0.5 * (r0 + r1)
+        yg = yt + 0.002
+        gem = [lp(rm - 0.018, -0.018, yg), lp(rm - 0.018, 0.018, yg),
+               lp(rm + 0.018, 0.024, yg), lp(rm + 0.018, -0.024, yg)]
+        node.face(gem, stone, PLASTER_UV, 1.05, out=UP)
+
+    # Central embossed metallic medallion deck (BaseMetal concentric-circle block)
+    node.tint = f["medallion_tint"]
+    r_d = PLATFORM_R_DECK
+    r_dc = r_d - 0.014
+    y_d = PLATFORM_H_DECK
+    u0, v0, u1, v1 = METAL_RING_DISC
+
+    def disc_uv(p):
+        return (u0 + (p[0] + r_d) / (2 * r_d) * (u1 - u0),
+                v0 + (p[2] + r_d) / (2 * r_d) * (v1 - v0))
+
+    for k in range(PLATFORM_SEG):
+        a0 = math.tau * k / PLATFORM_SEG
+        a1 = math.tau * (k + 1) / PLATFORM_SEG
+        out_r = polar_xz(1.0, 0.5 * (a0 + a1))
+        p_c = (0.0, y_d, 0.0)
+        p_m0 = polar_xz(r_dc * 0.52, a0, y_d)
+        p_m1 = polar_xz(r_dc * 0.52, a1, y_d)
+        node.face([p_c, p_m0, p_m1], metal, [disc_uv(p) for p in (p_c, p_m0, p_m1)], 1.00, out=UP)
+        p_o0 = polar_xz(r_dc, a0, y_d)
+        p_o1 = polar_xz(r_dc, a1, y_d)
+        pts = [p_m0, p_o0, p_o1, p_m1]
+        node.face(pts, metal, [disc_uv(p) for p in pts], 0.96, out=UP)
+        p_b0 = polar_xz(r_d, a0, PLATFORM_H_TRENCH - 0.002)
+        p_b1 = polar_xz(r_d, a1, PLATFORM_H_TRENCH - 0.002)
+        bev = [p_o0, p_b0, p_b1, p_o1]
+        node.face(bev, metal, uv_fit(bev, METAL_PLAIN, X, Z), 0.78, out=add(out_r, UP))
+
+    # Central sculpted metallic keystone hub + faction accent ring
+    node.tint = f["lug_tint"]
+    r_hub = 0.088
+    y_hub = y_d + 0.004
+    for k in range(8):
+        a0 = math.tau * k / 8 + math.pi / 8
+        a1 = math.tau * (k + 1) / 8 + math.pi / 8
+        out_r = polar_xz(1.0, 0.5 * (a0 + a1))
+        top_tri = [(0.0, y_hub, 0.0), polar_xz(r_hub - 0.010, a0, y_hub),
+                   polar_xz(r_hub - 0.010, a1, y_hub)]
+        node.face(top_tri, metal, uv_fit(top_tri, METAL_PLAIN, X, Z), 1.02, out=UP)
+        bev = [polar_xz(r_hub - 0.010, a0, y_hub), polar_xz(r_hub, a0, y_d),
+               polar_xz(r_hub, a1, y_d), polar_xz(r_hub - 0.010, a1, y_hub)]
+        node.face(bev, metal, uv_fit(bev, METAL_PLAIN, X, Z), 0.84, out=add(out_r, UP))
+
+    if not f["round_posts"]:
+        node.tint = (1.0, 1.0, 1.0)
+        r_a0, r_a1 = 0.165, 0.192
+        for k in range(16):
+            a0 = math.tau * k / 16
+            a1 = math.tau * (k + 1) / 16
+            pts = [polar_xz(r_a0, a0, y_d + 0.002), polar_xz(r_a0, a1, y_d + 0.002),
+                   polar_xz(r_a1, a1, y_d + 0.002), polar_xz(r_a1, a0, y_d + 0.002)]
+            node.face(pts, accent, uv_fit(pts, WOOD_GRAIN_TILES[0], X, Z), 0.96, out=UP)
+
+    node.tint = (1.0, 1.0, 1.0)
 
 
-def _vec3(v: tuple[float, float, float]) -> bytes:
-    return f_float(1, v[0]) + f_float(2, v[1]) + f_float(3, v[2])
+def build_route_ring(node, f):
+    """Sleek luminous runic circuit shown by RingNode only while the pair is live & charged."""
+    mat = f["horizon"]
+    y_top = ROUTE_RING_RISE
+    node.tint = f["route_tint"]
+
+    def add_arc_band(r0, r1, a0, a1, segs, y_hi=y_top, tone=1.02):
+        for s in range(segs):
+            t0 = lerp(a0, a1, s / segs)
+            t1 = lerp(a0, a1, (s + 1) / segs)
+            out_r = polar_xz(1.0, 0.5 * (t0 + t1))
+            top = [polar_xz(r0, t0, y_hi), polar_xz(r0, t1, y_hi),
+                   polar_xz(r1, t1, y_hi), polar_xz(r1, t0, y_hi)]
+            node.face(top, mat, PLASTER_UV, tone, out=UP)
+            ow = [polar_xz(r1, t0, 0.0), polar_xz(r1, t1, 0.0),
+                  polar_xz(r1, t1, y_hi), polar_xz(r1, t0, y_hi)]
+            node.face(ow, mat, PLASTER_UV, tone * 0.85, out=out_r)
+            iw = [polar_xz(r0, t0, 0.0), polar_xz(r0, t1, 0.0),
+                  polar_xz(r0, t1, y_hi), polar_xz(r0, t0, y_hi)]
+            node.face(iw, mat, PLASTER_UV, tone * 0.82, out=mul(out_r, -1.0))
+
+    # 8 precision glowing arc runes riding on the stowed ring crown
+    for k in range(8):
+        a0 = math.tau * k / 8 + 0.12
+        a1 = math.tau * (k + 1) / 8 - 0.12
+        add_arc_band(0.366, 0.384, a0, a1, 3, y_hi=0.002, tone=1.08)
+
+    # Crisp thin inner runic halo around the central medallion
+    add_arc_band(0.228, 0.246, 0.0, math.tau, 24, y_hi=y_top, tone=1.04)
+
+    # Delicate luminous ring crowning the center hub
+    add_arc_band(0.042, 0.062, 0.0, math.tau, 8, y_hi=y_top + 0.002, tone=1.10)
+    node.tint = (1.0, 1.0, 1.0)
 
 
-def _quat(q: tuple[float, float, float, float]) -> bytes:
-    return (f_float(1, q[0]) + f_float(2, q[1]) + f_float(3, q[2]) + f_float(4, q[3]))
+def build_transport_ring_body(node, f):
+    """Solid forged BaseMetal Stargate transport ring chassis + 8 exterior clasps."""
+    metal = f["metal"]
+    rng = node.rng
+    ro, ri = TR_R_OUT, TR_R_IN
+    rw = ro - 0.008  # recessed horizontal waist groove around the exterior
+    h, b = TR_H, TR_BEVEL
+    g0, g1 = 0.028, h - 0.028
+
+    profile = [
+        (ro, b, 0.90),
+        (ro, g0, 0.94),
+        (rw, g0 + 0.004, 0.62),
+        (rw, g1 - 0.004, 0.62),
+        (ro, g1, 0.96),
+        (ro, h - b, 0.98),
+        (ro - b, h, 1.14),
+        (ri + b, h, 1.10),
+        (ri, h - b, 0.78),
+        (ri, b, 0.68),
+        (ri + b, 0.0, 0.56),
+        (ro - b, 0.0, 0.60),
+    ]
+    n_p = len(profile)
+    for s in range(TR_SEG):
+        a0 = math.tau * s / TR_SEG
+        a1 = math.tau * (s + 1) / TR_SEG
+        am = 0.5 * (a0 + a1)
+        ca, sa = math.cos(am), math.sin(am)
+        tang = (-sa, 0.0, ca)
+        radial = (ca, 0.0, sa)
+        seg_var = rng.uniform(0.92, 1.04)
+        slat = METAL_SLATS[s % len(METAL_SLATS)]
+        for p_idx in range(n_p):
+            r0, y0, sh0 = profile[p_idx]
+            r1, y1, sh1 = profile[(p_idx + 1) % n_p]
+            dr, dy = r1 - r0, y1 - y0
+            nr, ny = dy, -dr
+            ln = math.hypot(nr, ny) or 1.0
+            nr, ny = nr / ln, ny / ln
+            out_dir = (nr * ca, ny, nr * sa)
+            pts = [polar_xz(r0, a0, y0), polar_xz(r0, a1, y0),
+                   polar_xz(r1, a1, y1), polar_xz(r1, a0, y1)]
+            in_groove = (r0 < ro - 0.004 and r1 < ro - 0.004 and y0 >= g0 and y1 <= g1)
+            node.tint = f["chevron_tint"] if in_groove else f["gate_tint"]
+            uv_rect = METAL_PLAIN if abs(dr) > abs(dy) else slat
+            uv = uv_fit(pts, uv_rect, tang, Y if abs(dy) >= abs(dr) else radial)
+            node.face(pts, metal, uv, 0.5 * (sh0 + sh1) * seg_var, out=out_dir)
+
+    node.tint = f["chevron_tint"]
+    for k in range(TR_RIBS):
+        a = math.tau * k / TR_RIBS
+        ca, sa = math.cos(a), math.sin(a)
+        rad = (ca, 0.0, sa)
+        tang = (-sa, 0.0, ca)
+
+        def rp(r, t, y):
+            return (r * ca + t * tang[0], y, r * sa + t * tang[2])
+
+        r_in_r, r_out_r = ro - 0.006, ro + 0.017
+        w = 0.048
+        y0, y1 = b * 0.55, h - b * 0.55
+        front = [rp(r_out_r, -w * 0.80, y0 + 0.007), rp(r_out_r, w * 0.80, y0 + 0.007),
+                 rp(r_out_r, w * 0.80, y1 - 0.007), rp(r_out_r, -w * 0.80, y1 - 0.007)]
+        node.face(front, metal, uv_fit(front, METAL_PLAIN, tang, Y), 1.04, out=rad)
+        back = [rp(r_in_r, -w, y0), rp(r_in_r, w, y0), rp(r_in_r, w, y1), rp(r_in_r, -w, y1)]
+        outs = (DOWN, tang, UP, mul(tang, -1.0))
+        shs = (0.58, 0.86, 1.12, 0.86)
+        for j in range(4):
+            jn = (j + 1) % 4
+            node.quad(back[j], front[j], front[jn], back[jn], metal,
+                      uv_fit([back[j], front[j], front[jn], back[jn]], METAL_PLAIN, tang, Y),
+                      shs[j], out=outs[j])
+    node.tint = (1.0, 1.0, 1.0)
 
 
-def spin_animation(position: tuple[float, float, float],
-                   frames: int = SPIN_FRAMES,
-                   framerate: float = SPIN_FRAMERATE) -> bytes:
-    """Node.NodeAnimations entry (Node field 10), "Spin": the arm node sways
-    ±SWAY_DEG around local Z while pulsing radially ±PULSE, out of phase, so
-    the arms read as flowing toward the eye. All keyframes stay inside the
-    quaternion hemisphere (see the constants comment for why not a full spin)."""
-    out = f_string(1, "Spin") + f_float(2, framerate)
-    for k in range(frames):
-        phase = math.tau * k / frames
-        half_angle = math.radians(SWAY_DEG) * math.sin(phase) / 2.0
-        q = (0.0, 0.0, math.sin(half_angle), math.cos(half_angle))
-        scale = 1.0 + PULSE * math.sin(phase - math.pi / 2.0)
-        out += f_message(3, f_message(1, _vec3(position))      # Position (Vector3Float)
-                         + f_message(2, _quat(q))              # Rotation (QuaternionFloat)
-                         + f_message(3, _vec3((scale, scale, 1.0))))  # Scale
-    return f_message(10, out)
+def build_transport_ring_glow(node, f):
+    """Dedicated glow child node (separate from BaseMetal so PrefabOptimization never merges them)."""
+    glow = f["horizon"]
+    ro, ri = TR_R_OUT, TR_R_IN
+    rw = ro - 0.008
+    h, b = TR_H, TR_BEVEL
+    g0, g1 = 0.028, h - 0.028
+
+    node.tint = (1.0, 1.0, 1.0)
+    # 1) Bold luminous inner energy liner + angled top/bottom inner glow bevels (visible from iso camera)
+    r_in_wall = ri - 0.004
+    r_in_bev = ri + b * 0.78
+    for s in range(TR_SEG):
+        a0 = math.tau * s / TR_SEG
+        a1 = math.tau * (s + 1) / TR_SEG
+        am = 0.5 * (a0 + a1)
+        in_dir = polar_xz(-1.0, am)
+        # Inner bore vertical band
+        pts = [polar_xz(r_in_wall, a0, b), polar_xz(r_in_wall, a1, b),
+               polar_xz(r_in_wall, a1, h - b), polar_xz(r_in_wall, a0, h - b)]
+        node.face(pts, glow, PLASTER_UV, 1.0, out=in_dir)
+        # Upper inward-facing glow chamfer (catches overhead isometric camera cleanly)
+        top_bev = [polar_xz(r_in_wall, a0, h - b), polar_xz(r_in_wall, a1, h - b),
+                   polar_xz(r_in_bev, a1, h + 0.002), polar_xz(r_in_bev, a0, h + 0.002)]
+        node.face(top_bev, glow, PLASTER_UV, 1.15, out=add(in_dir, UP))
+        # Lower inward-facing glow chamfer
+        bot_bev = [polar_xz(r_in_bev, a0, -0.001), polar_xz(r_in_bev, a1, -0.001),
+                   polar_xz(r_in_wall, a1, b), polar_xz(r_in_wall, a0, b)]
+        node.face(bot_bev, glow, PLASTER_UV, 0.92, out=add(in_dir, DOWN))
+
+    # 2) 8 exterior recessed emitter light bars nestled in the waist channel between clasps
+    r_glow_out = rw + 0.004
+    yw0, yw1 = g0 + 0.004, g1 - 0.004
+    for k in range(TR_RIBS):
+        a_mid = math.tau * (k + 0.5) / TR_RIBS
+        span = 0.155
+        for sub_i in range(2):
+            a0 = lerp(a_mid - span, a_mid + span, sub_i / 2)
+            a1 = lerp(a_mid - span, a_mid + span, (sub_i + 1) / 2)
+            out_dir = polar_xz(1.0, 0.5 * (a0 + a1))
+            pts = [polar_xz(r_glow_out, a0, yw0), polar_xz(r_glow_out, a1, yw0),
+                   polar_xz(r_glow_out, a1, yw1), polar_xz(r_glow_out, a0, yw1)]
+            node.face(pts, glow, PLASTER_UV, 1.05, out=out_dir)
 
 
-def idle_animation(position: tuple[float, float, float]) -> bytes:
-    """Node.NodeAnimations entry, "Idle": one frame holding the node's own
-    transform, so the model imports with an IAnimator; the zipline tower
-    decorators dereference one and the game NREs without it."""
-    frame = (f_message(1, _vec3(position))
-             + f_message(2, _quat((0.0, 0.0, 0.0, 1.0)))
-             + f_message(3, _vec3((1.0, 1.0, 1.0))))
-    return f_message(10, f_string(1, "Idle") + f_float(2, 1.0) + f_message(3, frame))
+# ---------------------------------------------------------------- animations
+
+def spin_animation(position, sway_deg=SWAY_DEG, phase_shift=0.0, pulse=PULSE):
+    """Calm 4-second Spin track for counter-drifting water-caustic shimmer layers."""
+    body = tm.ld(1, b"Spin") + tm.f32(2, float(SPIN_FRAMERATE))
+    for k in range(SPIN_FRAMES):
+        phase = math.tau * k / SPIN_FRAMES + phase_shift
+        half_ang = math.radians(sway_deg) * math.sin(phase) / 2.0
+        q = (0.0, 0.0, math.sin(half_ang), math.cos(half_ang))
+        sc_x = 1.0 + pulse * math.sin(phase)
+        sc_y = 1.0 + pulse * math.cos(phase)
+        sc_z = 1.0 + 0.16 * math.sin(2.0 * phase)
+        body += tm.ld(3, tm.vec3_msg(1, position) + tm.quat_msg(2, q) + tm.vec3_msg(3, (sc_x, sc_y, sc_z)))
+    return [(10, body)]
 
 
-def build_node(name: str, parts, parent: int = -1,
-               position: tuple[float, float, float] = (0.0, 0.0, 0.0),
-               extra: bytes = b"") -> bytes:
-    """parts: callables returning (verts, norms, uvs, submeshes) with submeshes as
-    (indices, material) tuples. `extra` is appended raw (used for animations).
-    Vertices are in this node's local space; the importer applies parent,
-    position, rotation (identity) and scale (one) as transform values."""
-    verts: list = []
-    norms: list = []
-    uvs: list = []
-    # One submesh per material per node; every extra submesh is an extra draw
-    # call, so index lists sharing a material are merged (chevron bands into the
-    # ring, the six pedestal boxes into one frame).
-    by_material: dict[str, list[int]] = {}
-    for make in parts:
-        p_verts, p_norms, p_uvs, submeshes = make()
-        base = len(verts)
-        verts += p_verts
-        norms += p_norms
-        uvs += p_uvs
-        for indices, material in submeshes:
-            _assert_sound_triangles(indices, p_verts)
-            by_material.setdefault(material, []).extend(base + i for i in indices)
-    meshes = [f_message(8, packed_ints(1, idxs) + f_string(2, mat))
-              for mat, idxs in by_material.items()]
-
-    def prop(pname: str, dim: int, values: list) -> bytes:
-        data = b"".join(struct.pack("<" + "f" * dim, *v[-dim:]) for v in values)
-        return (f_string(1, pname) + f_varint(2, 4) + f_varint(3, dim)
-                + f_bytes(4, data))
-
-    node = (f_varint(1, parent)
-            + f_string(2, name)
-            + f_message(3, _vec3(position))
-            + f_varint(6, len(verts))
-            + f_message(7, prop("position", 3, verts))
-            + f_message(7, prop("normal", 3, norms))
-            + f_message(7, prop("uv0", 2, uvs)))
-    node += b"".join(meshes)
-    node += (f_message(4, f_float(4, 1.0))      # Rotation identity (0,0,0,1)
-             + f_message(5, f_float(1, 1.0) + f_float(2, 1.0) + f_float(3, 1.0)))  # Scale
-    return node + extra
+def horizon_breathe_animation(position):
+    """Gentle 4-second Z-breathing on the faceted Horizon puddle so light shifts across water facets."""
+    body = tm.ld(1, b"Spin") + tm.f32(2, float(SPIN_FRAMERATE))
+    q = (0.0, 0.0, 0.0, 1.0)
+    for k in range(SPIN_FRAMES):
+        phase = math.tau * k / SPIN_FRAMES
+        sc_z = 1.0 + 0.22 * math.sin(phase)
+        body += tm.ld(3, tm.vec3_msg(1, position) + tm.quat_msg(2, q) + tm.vec3_msg(3, (1.0, 1.0, sc_z)))
+    return [(10, body)]
 
 
-def _assert_sound_triangles(indices: list[int], verts: list) -> None:
-    """Zero-area triangles render nothing but pass structural checks; this guard
-    exists because exactly that bug shipped an invisible pedestal once."""
-    for t in range(0, len(indices), 3):
-        a, b, c = (verts[indices[t + k]] for k in range(3))
-        if a == b or b == c or a == c:
-            raise AssertionError(f"degenerate triangle at output triangle {t // 3}")
+def idle_animation(position):
+    """1-frame Idle node animation so RingPlatform imports with an IAnimator."""
+    frame = (tm.vec3_msg(1, position)
+             + tm.quat_msg(2, (0.0, 0.0, 0.0, 1.0))
+             + tm.vec3_msg(3, (1.0, 1.0, 1.0)))
+    return [(10, tm.ld(1, b"Idle") + tm.f32(2, 1.0) + tm.ld(3, frame))]
 
 
-def make_model(name: str, nodes: list[bytes]) -> bytes:
-    return f_varint(1, 1) + f_string(2, name) + b"".join(f_message(3, n) for n in nodes)
+# ---------------------------------------------------------------- serialization
+
+def prop(dim, values):
+    return {"type": 4, "dim": dim, "data": values}
+
+
+def rounded(values, digits=5):
+    return [round(v, digits) for v in values]
+
+
+def serialize(nodes, name):
+    encoded_nodes = []
+    for idx, node in enumerate(nodes):
+        out = tm.empty_node(node.name, node.parent)
+        out["pos"], out["rot"], out["scl"] = node.position, node.rotation, node.scale
+        shift = OFFSET if idx == 0 else (0.0, 0.0, 0.0)
+        position, normal, tan, color, uv = [], [], [], [], []
+        for material, (verts, indices) in node.parts.items():
+            base = len(position) // 3
+            for p, n, u, rgb, (tg, w) in verts:
+                position += rounded(add(p, shift))
+                normal += rounded(n)
+                tan += rounded(tg) + [w]
+                color += rounded([max(0.0, min(2.0, c)) for c in rgb], 4) + [1.0]
+                uv += rounded(u)
+            out["meshes"].append({"material": material, "indices": [base + i for i in indices]})
+        out["vc"] = len(position) // 3
+        if position:
+            out["props"] = {
+                "position": prop(3, position),
+                "normal": prop(3, normal),
+                "tangent": prop(4, tan),
+                "color": prop(4, color),
+                "uv0": prop(2, uv),
+            }
+        else:
+            out["props"] = {"position": prop(3, []), "normal": prop(3, []), "tangent": prop(4, [])}
+        out["anims"] = node.animation or []
+        encoded_nodes.append(out)
+    return zlib.compress(tm.encode_model({"version": 1, "name": name, "nodes": encoded_nodes}), 6)
+
+
+# ---------------------------------------------------------------- assembly
+
+def build_teleporter(faction):
+    f = FACTIONS[faction]
+    rng = random.Random(SEED)
+    name = f"Teleporter.{faction}"
+    root = Node(name, rng, parent=-1)
+    build_gate_plinth(root, f)
+    build_stargate_ring(root, f)
+    build_chevrons(root, f)
+
+    hpos = (OFFSET[0], GATE_CY, OFFSET[2])
+    horizon = Node("Horizon", rng, parent=0, position=hpos)
+    build_horizon_disc(horizon, f)
+    horizon.animation = horizon_breathe_animation(hpos)
+
+    shimmer_a = Node("ShimmerA", rng, parent=0, position=hpos)
+    build_horizon_shimmer(shimmer_a, f, SHIMMER_A_GLINTS, z_base=0.0102, z_peak=0.0128)
+    shimmer_a.animation = spin_animation(hpos, sway_deg=SWAY_DEG, phase_shift=0.0, pulse=PULSE)
+
+    shimmer_b = Node("ShimmerB", rng, parent=0, position=hpos)
+    build_horizon_shimmer(shimmer_b, f, SHIMMER_B_GLINTS, z_base=0.0114, z_peak=0.0140)
+    shimmer_b.animation = spin_animation(hpos, sway_deg=-SWAY_DEG * 0.85, phase_shift=math.pi * 0.65, pulse=PULSE * 0.85)
+
+    # Hidden transit ripple carrier (cloned on crossing by TeleporterNode.PlayCrossingSplash)
+    splash_idx = 4
+    splash = Node("Splash", rng, parent=0, position=hpos)
+    waves = []
+    for w, (hw, cz) in enumerate(((0.036, 0.034), (0.030, 0.028), (0.026, 0.023), (0.022, 0.019))):
+        wnode = Node(f"Wave{w}", rng, parent=splash_idx, position=(0.0, 0.0, 0.0))
+        build_water_ripple_wave(wnode, f, r_center=0.280, half_w=hw, crest_z=cz, segs=32)
+        waves.append(wnode)
+
+    return [root, horizon, shimmer_a, shimmer_b, splash] + waves, name
+
+
+def build_ring_platform_model(faction):
+    f = FACTIONS[faction]
+    rng = random.Random(SEED + 1)
+    name = f"RingPlatform.{faction}"
+    root = Node(name, rng, parent=-1)
+    build_ring_platform(root, f)
+
+    rpos = (OFFSET[0], ROUTE_RING_Y, OFFSET[2])
+    route = Node("RouteRing", rng, parent=0, position=rpos)
+    build_route_ring(route, f)
+    route.animation = idle_animation(rpos)
+
+    sweep = Node("TransportRings", rng, parent=0, position=rpos)
+    nodes = [root, route, sweep]
+    for band in range(TR_COUNT):
+        ring_idx = len(nodes)
+        rnode = Node(f"Ring{band}", rng, parent=2, position=(0.0, TR_BASE_Y + band * TR_PITCH, 0.0))
+        build_transport_ring_body(rnode, f)
+        nodes.append(rnode)
+        gnode = Node(f"RingGlow{band}", rng, parent=ring_idx, position=(0.0, 0.0, 0.0))
+        build_transport_ring_glow(gnode, f)
+        nodes.append(gnode)
+    return nodes, name
 
 
 # ---------------------------------------------------------------- validation
 
-def validate(blob: bytes, name: str) -> None:
-    assert blob[0] == 0x78 and blob[1] == 0x9C, "missing zlib header"
-    raw = zlib.decompress(blob)
-
-    pos = 0
-    def rd_varint() -> int:
-        nonlocal pos
-        shift, out = 0, 0
-        while True:
-            b = raw[pos]; pos += 1
-            out |= (b & 0x7F) << shift
-            if not b & 0x80:
-                return out
-            shift += 7
-    def rd_field():
-        nonlocal pos
-        key = rd_varint()
-        field, wire = key >> 3, key & 7
-        if wire == 0: return field, rd_varint()
-        if wire == 5: pos += 4; return field, None
-        if wire == 2:
-            n = rd_varint()
-            data = raw[pos:pos + n]; pos += n
-            return field, data
-        raise AssertionError(f"unexpected wire type {wire}")
-
-    model_fields = {}
-    while pos < len(raw):
-        f, v = rd_field()
-        model_fields.setdefault(f, []).append(v)
-    assert 1 in model_fields and model_fields[1][0] == 1, "version"
-    nodes = model_fields.get(3, [])
-    assert nodes, "no nodes"
-
-    total_verts = total_meshes = total_anims = 0
-    for node_idx, node in enumerate(nodes):
-        raw = node; pos = 0
-        node_fields = {}
-        while pos < len(raw):
-            f, v = rd_field()
-            node_fields.setdefault(f, []).append(v)
-        parent = node_fields.get(1, [-1])[0]
-        if parent >= 1 << 63:                     # sign-extended int32 varint
-            parent -= 1 << 64
-        assert -1 <= parent < len(nodes), "parent index out of range"
-        vcount = node_fields[6][0]
-        props = {}
-        for data in node_fields.get(7, []):
-            p = 0
-            n_raw = data
-            def rd2():
-                nonlocal p
-                shift, out = 0, 0
-                while True:
-                    b = n_raw[p]; p += 1
-                    out |= (b & 0x7F) << shift
-                    if not b & 0x80: return out
-                    shift += 7
-            fields = {}
-            while p < len(n_raw):
-                key = rd2(); f, wire = key >> 3, key & 7
-                if wire == 0: fields[f] = rd2()
-                elif wire == 5: p += 4
-                elif wire == 2:
-                    ln = rd2(); fields[f] = n_raw[p:p + ln]; p += ln
-                else: raise AssertionError("bad wire")
-            props[fields[1].decode()] = fields[4]
-        assert len(props["position"]) == vcount * 12, "position size"
-        assert len(props["normal"]) == vcount * 12, "normal size"
-        assert len(props["uv0"]) == vcount * 8, "uv0 size"
-        max_index = 0
-        mesh_count = 0
-        for data in node_fields.get(8, []):
-            mesh_count += 1
-            p = 0; n_raw = data
-            def rd3():
-                nonlocal p
-                shift, out = 0, 0
-                while True:
-                    b = n_raw[p]; p += 1
-                    out |= (b & 0x7F) << shift
-                    if not b & 0x80: return out
-                    shift += 7
-            fields = {}
-            while p < len(n_raw):
-                key = rd3(); f, wire = key >> 3, key & 7
-                if wire == 0: fields[f] = rd3()
-                elif wire == 2:
-                    ln = rd3()
-                    if f == 1:
-                        chunk = n_raw[p:p + ln]
-                        q = 0
-                        idxs = []
-                        while q < len(chunk):
-                            shift, out = 0, 0
-                            while True:
-                                b = chunk[q]; q += 1
-                                out |= (b & 0x7F) << shift
-                                if not b & 0x80: break
-                                shift += 7
-                            idxs.append(out)
-                        assert all(i < vcount for i in idxs), "index out of range"
-                        max_index = max(max_index, max(idxs)) if idxs else max_index
-                    else:
-                        fields[f] = n_raw[p:p + ln]
-                    p += ln
-                else: raise AssertionError("bad wire")
-            assert 2 in fields and fields[2], "mesh without material"
-        for anim in node_fields.get(10, []):          # NodeAnimations
-            total_anims += 1
-            p = 0; n_raw = anim
-
-            def rd4() -> int:
-                nonlocal p
-                shift, out = 0, 0
-                while True:
-                    b = n_raw[p]; p += 1
-                    out |= (b & 0x7F) << shift
-                    if not b & 0x80: return out
-                    shift += 7
-
-            frame_count = 0
-            while p < len(n_raw):
-                key = rd4(); f, wire = key >> 3, key & 7
-                if wire == 0: rd4()
-                elif wire == 5: p += 4
-                elif wire == 2:
-                    ln = rd4()
-                    if f == 3: frame_count += 1        # repeated NodeAnimationFrame
-                    p += ln
-                else: raise AssertionError("bad wire")
-            assert frame_count > 0, "node animation without frames (game throws)"
-        total_verts += vcount
-        total_meshes += mesh_count
-    print(f"  {name}: {len(nodes)} nodes, {total_verts} verts, {total_meshes} submeshes, "
-          f"{total_anims} node animations, OK")
+def material_whitelist(faction):
+    path = GAME_DATA / "StreamingAssets" / "Modding" / "Blueprints.zip"
+    if not path.exists():
+        return None
+    names = set()
+    with zipfile.ZipFile(path) as archive:
+        for collection in ("Common", faction):
+            entry = f"MaterialCollections/MaterialCollection.{collection}.blueprint.json"
+            data = json.loads(archive.read(entry))
+            for mat in data["MaterialCollectionSpec"]["Materials"]:
+                names.add(mat.split("/")[-1])
+    return names
 
 
-def main() -> None:
-    for faction, variant in VARIANTS.items():
-        variant.setdefault("faction", faction)
-        # station gate model; its Orb node is the station ride's clone
-        # source, hidden by TeleporterNode at Awake; the gate carries no
-        # sweep stack, the rings burst on the ring platform only
-        name = f"Teleporter.{faction}"
-        root = build_node(name, [
-            lambda: torus(variant),
-            lambda: plinth(variant),
-        ])
-        rails_node = build_node("Rails", [lambda: rails(variant)], parent=0)
-        horizon_pos = (CX, CY, CZ)
-        disc = build_node("Horizon", [lambda: horizon_disc(variant)],
-                          parent=0, position=horizon_pos)
-        arms = build_node("Arms", [lambda: horizon_arms(variant)],
-                          parent=0, position=horizon_pos,
-                          extra=spin_animation(horizon_pos))
-        orb_node = build_node("Orb", [lambda: orb(variant)],
-                              parent=0,
-                              position=(0.5, RAMP_H + 0.3, 0.5))
-        blob = zlib.compress(make_model(name, [root, rails_node, disc, arms,
-                                               orb_node]), 6)
-        validate(blob, name)
-        out = MOD_ROOT / f"{name}.timbermesh"
-        out.write_bytes(blob)
-        print(f"wrote {out}")
-        # ring platform model: flush plate, route-ring inscription, orb
-        pname = f"RingPlatform.{faction}"
-        plate = build_node(pname, [lambda: square_base(variant),
-                                   lambda: platform_base(variant)])
-        rings_node = build_node("RouteRing", [lambda: route_rings(variant)],
-                                parent=0, position=(0.5, PLATFORM_H, 0.5),
-                                extra=idle_animation((0.5, PLATFORM_H, 0.5)))
-        sweep_node = build_node("TransportRings", [], parent=0,
-                                position=(0.5, PLATFORM_H, 0.5))
-        orb_node = build_node("Orb", [lambda: orb(variant)],
-                              parent=0,
-                              position=(0.5, PLATFORM_H + 0.3, 0.5))
-        platform_nodes = [plate, rings_node, sweep_node, orb_node]
-        # one child per ring under the sweep carrier (index 2 above): the
-        # transit visual collapses the children onto the plate and re-extends
-        # them to these slots
-        platform_nodes += [build_node(f"Ring{band}",
-                                      [lambda: transport_ring(variant)],
-                                      parent=2,
-                                      position=(0.0, band * TR_PITCH, 0.0))
-                           for band in range(TR_COUNT)]
-        pblob = zlib.compress(make_model(pname, platform_nodes), 6)
-        validate(pblob, pname)
-        pout = MOD_ROOT / f"{pname}.timbermesh"
-        pout.write_bytes(pblob)
-        print(f"wrote {pout}")
+def validate(blob, name, faction, required_nodes, required_anim):
+    assert blob[0] == 0x78 and blob[1] == 0x9C, f"{name}: missing zlib header"
+    model = tm.parse_model(zlib.decompress(blob))
+    nodes = model["nodes"]
+    names = [n["name"] for n in nodes]
+    for req in required_nodes:
+        assert req in names, f"{name}: missing required node {req}"
+    whitelist = material_whitelist(faction)
+    total_verts = total_tris = total_anims = 0
+    found_anims = set()
+    for node in nodes:
+        assert -1 <= node["parent"] < len(nodes), f"{name}: bad parent"
+        vc = node["vc"]
+        props = node["props"]
+        if vc > 0:
+            for key, dim in (("position", 3), ("normal", 3), ("tangent", 4), ("color", 4), ("uv0", 2)):
+                assert key in props, f"{name}/{node['name']}: missing {key}"
+                data = props[key]["data"]
+                assert len(data) == vc * dim, f"{name}/{node['name']}: {key} len"
+                assert all(math.isfinite(v) for v in data), f"{name}/{node['name']}: non-finite {key}"
+            uvs = props["uv0"]["data"]
+            assert all(0.0 <= v <= 1.0 for v in uvs), f"{name}/{node['name']}: uv out of [0,1]"
+            nrms = props["normal"]["data"]
+            for i in range(0, len(nrms), 3):
+                ln = math.sqrt(nrms[i] ** 2 + nrms[i + 1] ** 2 + nrms[i + 2] ** 2)
+                assert abs(ln - 1.0) < 1e-3, f"{name}/{node['name']}: non-unit normal {ln}"
+        for mesh in node["meshes"]:
+            mat = mesh["material"]
+            assert mat, f"{name}/{node['name']}: empty material"
+            if whitelist is not None:
+                assert mat in whitelist, f"{name}/{node['name']}: material {mat!r} not in {faction} whitelist"
+            idxs = mesh["indices"]
+            assert len(idxs) % 3 == 0, f"{name}/{node['name']}: non-triangle index count"
+            assert all(0 <= i < vc for i in idxs), f"{name}/{node['name']}: index out of range"
+            total_tris += len(idxs) // 3
+        for field, raw in node["anims"]:
+            if field == 10:
+                total_anims += 1
+                parts = {f: v for f, _, v in tm.fields(raw)}
+                found_anims.add(parts[1].decode())
+                frames = sum(1 for f, wt, _ in tm.fields(raw) if f == 3 and wt == 2)
+                assert frames > 0, f"{name}/{node['name']}: animation without frames"
+        total_verts += vc
+    assert required_anim in found_anims, f"{name}: missing animation {required_anim!r}"
+    rpos = nodes[0]["props"]["position"]["data"]
+    xs, ys, zs = rpos[0::3], rpos[1::3], rpos[2::3]
+    assert min(xs) >= -0.01 and max(xs) <= 1.01, f"{name}: X bounds {min(xs):.3f}..{max(xs):.3f}"
+    assert min(zs) >= -0.01 and max(zs) <= 1.01, f"{name}: Z bounds {min(zs):.3f}..{max(zs):.3f}"
+    assert max(ys) <= 0.995, f"{name}: Y crown {max(ys):.3f} exceeds 0.995"
+    print(f"  {name}: {len(nodes)} nodes, {total_verts} verts, {total_tris} tris, "
+          f"bounds X[{min(xs):.3f},{max(xs):.3f}] Y[{min(ys):.3f},{max(ys):.3f}] "
+          f"Z[{min(zs):.3f},{max(zs):.3f}], OK")
+
+
+def main():
+    for faction in FACTIONS:
+        for builder, req_nodes, req_anim in (
+                (build_teleporter, ("Horizon", "ShimmerA", "ShimmerB", "Splash", "Wave0", "Wave3"), "Spin"),
+                (build_ring_platform_model, ("RouteRing", "TransportRings", "Ring0", "RingGlow0", "Ring4", "RingGlow4"), "Idle")):
+            nodes1, name = builder(faction)
+            blob1 = serialize(nodes1, name)
+            nodes2, _ = builder(faction)
+            blob2 = serialize(nodes2, name)
+            assert blob1 == blob2, f"{name}: non-deterministic serialization"
+            validate(blob1, name, faction, req_nodes, req_anim)
+            out = MOD_ROOT / f"{name}.timbermesh"
+            out.write_bytes(blob1)
+            sha = hashlib.sha256(blob1).hexdigest()[:12]
+            print(f"  wrote {out.name} ({len(blob1)} bytes, sha256:{sha})")
 
 
 if __name__ == "__main__":

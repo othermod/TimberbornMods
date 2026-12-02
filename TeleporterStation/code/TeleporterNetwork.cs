@@ -265,9 +265,15 @@ public class TeleporterNetwork : TeleporterLinkIndex, ILoadableSingleton, IPostL
     }
 
     // DESIGN.md#crossing-detection-and-billing
-    internal override void BillCrossing(Vector3Int entry)
+    internal override void BillCrossing(Vector3Int entry, Vector3Int exit)
     {
-        _stations.GetValueOrDefault(entry)?.RecordCrossing();
+        var entryStation = _stations.GetValueOrDefault(entry);
+        entryStation?.RecordCrossing();
+        entryStation?.PlayCrossingSplash();
+        if (exit != entry)
+        {
+            _stations.GetValueOrDefault(exit)?.PlayCrossingSplash();
+        }
     }
 
     // rescue, not equalizer; scaled with the 50x multiplier to keep the old crossing values: DESIGN.md#wormhole-siphon
@@ -703,18 +709,19 @@ public class TeleporterNetwork : TeleporterLinkIndex, ILoadableSingleton, IPostL
     {
         var towerA = _stations.GetValueOrDefault(start)?.GetComponent<ZiplineTower>();
         var towerB = _stations.GetValueOrDefault(end)?.GetComponent<ZiplineTower>();
-        if (towerA == null || towerB == null)
-        {
-            return false;
-        }
         if (add)
         {
+            if (towerA == null || towerB == null)
+            {
+                return false;
+            }
             // flights are the wormhole's only crossing; the span edge is the whole pair write: DESIGN.md#travel-every-crossing-is-an-instant-jump
-            WriteInstantEdge(towerA, towerB, true);
+            WriteInstantEdge(towerA.CableAnchorPointInt, towerB.CableAnchorPointInt, true);
             return true;
         }
-        WriteInstantEdge(towerA, towerB, false);
-        if (towerA.IsConnectedTo(towerB))
+        // removal goes by the pair's own coords: a demolished station is already unfindable, and coords are the anchor cells: DESIGN.md#travel-every-crossing-is-an-instant-jump
+        WriteInstantEdge(start, end, false);
+        if (towerA != null && towerB != null && towerA.IsConnectedTo(towerB))
         {
             _ziplineConnections.Disconnect(towerA, towerB);
             Debug.Log($"[TeleporterStation] station zipline {start} -> {end} disconnected");
@@ -723,10 +730,8 @@ public class TeleporterNetwork : TeleporterLinkIndex, ILoadableSingleton, IPostL
     }
 
     // the priced span edge is the crossing; the game's zipline transformer claims only its own regular group: DESIGN.md#travel-every-crossing-is-an-instant-jump
-    private void WriteInstantEdge(ZiplineTower towerA, ZiplineTower towerB, bool add)
+    private void WriteInstantEdge(Vector3Int a, Vector3Int b, bool add)
     {
-        var a = towerA.CableAnchorPointInt;
-        var b = towerB.CableAnchorPointInt;
         if (add)
         {
             _navMeshService.AddEdge(NavMeshEdge.CreateGrouped(a, b, GroupId, isRoad: true, EdgeCost));

@@ -26,18 +26,23 @@ public class RingNode : BaseComponent, IAwakableComponent, IFinishedStateListene
     // the route indicator (the platform's pale ring inscription): DESIGN.md#ring-pairs
     private const string RouteRingNodeName = "RouteRing";
 
-    // hidden helper nodes; the stack is the crossing burst's clone source: DESIGN.md#travel-every-crossing-is-an-instant-jump
-    private const string OrbNodeName = "Orb";
+    // hidden helper node; the stack is the crossing burst's clone source: DESIGN.md#travel-every-crossing-is-an-instant-jump
     private const string SweepNodeName = "TransportRings";
 
-    // the burst's wall-clock span, the old sweep's ride-time duration: DESIGN.md#travel-every-crossing-is-an-instant-jump
+    // the burst's wall-clock span: rise, brief hold at full column height, then retract: DESIGN.md#travel-every-crossing-is-an-instant-jump
     private const float BurstSeconds = 1.1f;
 
-    // rise fills the first half of the span, retract the second: DESIGN.md#travel-every-crossing-is-an-instant-jump
-    private const float BurstRiseFraction = 0.5f;
+    private const float BurstRiseEnd = 0.40f;
 
-    // glow through the game's own highlight emission channel: DESIGN.md#travel-every-crossing-is-an-instant-jump
-    private const float BurstEmission = 2.5f;
+    private const float BurstHoldEnd = 0.60f;
+
+    // hides rings still stowed below the plate so elevated platforms never bleed rings underneath: DESIGN.md#travel-every-crossing-is-an-instant-jump
+    private const float BurstHideBelowY = -0.045f;
+
+    // glow through EnvironmentURP _EmissionColor on dedicated RingGlow* child nodes: DESIGN.md#travel-every-crossing-is-an-instant-jump
+    private const float BurstEmission = 3.2f;
+
+    private const string RingGlowPrefix = "RingGlow";
 
     private static readonly int ColorProperty = Shader.PropertyToID("_Color");
     private static readonly int EmissionColorProperty = Shader.PropertyToID("_EmissionColor");
@@ -70,12 +75,12 @@ public class RingNode : BaseComponent, IAwakableComponent, IFinishedStateListene
     private bool _charged;
     private RingNode _partner;
     private GameObject _routeRing;
-    private GameObject _orb;
     private GameObject _sweep;
     private GameObject _burst;
     private Material _burstMaterial;
     private Transform[] _burstRings;
     private float[] _burstSlots;
+    private float _burstTopSlot;
     private float _burstSeconds;
     private Vector3? _anchorOffset;
 
@@ -138,7 +143,6 @@ public class RingNode : BaseComponent, IAwakableComponent, IFinishedStateListene
 
     private void HideCloneSources()
     {
-        _orb = HiddenCloneSource(OrbNodeName, _orb);
         _sweep = HiddenCloneSource(SweepNodeName, _sweep);
     }
 
@@ -188,7 +192,6 @@ public class RingNode : BaseComponent, IAwakableComponent, IFinishedStateListene
         _rings.RingStateChanged -= OnRingStateChanged;
         _rings.Unregister(Coordinates);
         _routeRing = null;
-        _orb = null;
         _sweep = null;
         DestroyBurst();
     }
@@ -235,16 +238,42 @@ public class RingNode : BaseComponent, IAwakableComponent, IFinishedStateListene
             DestroyBurst();
             return;
         }
-        var extension = progress < BurstRiseFraction
-            ? progress / BurstRiseFraction
-            : 1f - (progress - BurstRiseFraction) / (1f - BurstRiseFraction);
+        float extension;
+        if (progress < BurstRiseEnd)
+        {
+            extension = Mathf.SmoothStep(0f, 1f, progress / BurstRiseEnd);
+        }
+        else if (progress < BurstHoldEnd)
+        {
+            extension = 1f;
+        }
+        else
+        {
+            extension = 1f - Mathf.SmoothStep(0f, 1f, (progress - BurstHoldEnd) / (1f - BurstHoldEnd));
+        }
+        PositionBurstRings(extension);
+    }
+
+    private void PositionBurstRings(float extension)
+    {
+        var drop = _burstTopSlot * (1f - extension);
         for (var i = 0; i < _burstRings.Length; i++)
         {
-            _burstRings[i].localPosition = new Vector3(0f, _burstSlots[i] * extension, 0f);
+            var y = _burstSlots[i] - drop;
+            var visible = y > BurstHideBelowY;
+            var ringObj = _burstRings[i].gameObject;
+            if (ringObj.activeSelf != visible)
+            {
+                ringObj.SetActive(visible);
+            }
+            if (visible)
+            {
+                _burstRings[i].localPosition = new Vector3(0f, y, 0f);
+            }
         }
     }
 
-    // the stack bursts from the plate's top center: DESIGN.md#travel-every-crossing-is-an-instant-jump
+    // the stack telescopes out of the floor stow trench ring by ring: DESIGN.md#travel-every-crossing-is-an-instant-jump
     internal void PlayCrossingBurst()
     {
         // a live burst must yield its slot; an overwritten clone freezes forever, its material destroyed by the next tint (the frozen magenta rings): DESIGN.md#travel-every-crossing-is-an-instant-jump
@@ -260,21 +289,27 @@ public class RingNode : BaseComponent, IAwakableComponent, IFinishedStateListene
         var root = _burst.transform;
         _burstRings = new Transform[root.childCount];
         _burstSlots = new float[root.childCount];
+        _burstTopSlot = 0f;
         for (var i = 0; i < root.childCount; i++)
         {
-            var ring = root.GetChild(i);
-            _burstRings[i] = ring;
-            _burstSlots[i] = ring.localPosition.y;
-            ring.localPosition = Vector3.zero;
+            var child = root.GetChild(i);
+            _burstRings[i] = child;
+            var slot = child.localPosition.y;
+            _burstSlots[i] = slot;
+            if (slot > _burstTopSlot)
+            {
+                _burstTopSlot = slot;
+            }
         }
         TintBurst();
+        PositionBurstRings(0f);
     }
 
-    // tint via _Color, glow through the highlight emission channel (one material per clone): DESIGN.md#travel-every-crossing-is-an-instant-jump
+    // glow only the dedicated RingGlow* child nodes so AutoAtlasing/MergeMeshes never touches the BaseMetal chassis: docs/game-internals.md
     private void TintBurst()
     {
         var color = _rings.TravellerColor;
-        var renderers = _burst.GetComponentsInChildren<MeshRenderer>();
+        var renderers = _burst.GetComponentsInChildren<MeshRenderer>(true);
         if (renderers.Length == 0)
         {
             return;
@@ -283,12 +318,24 @@ public class RingNode : BaseComponent, IAwakableComponent, IFinishedStateListene
             color.r / TeleporterNode.HorizonTexel.x,
             color.g / TeleporterNode.HorizonTexel.y,
             color.b / TeleporterNode.HorizonTexel.z, 1f);
-        _burstMaterial = new Material(renderers[0].sharedMaterial);
-        _burstMaterial.SetColor(ColorProperty, tinted);
-        _burstMaterial.SetColor(EmissionColorProperty, color * BurstEmission);
         foreach (var renderer in renderers)
         {
-            var materials = renderer.sharedMaterials;
+            if (!renderer.gameObject.name.StartsWith(RingGlowPrefix, System.StringComparison.Ordinal))
+            {
+                continue;
+            }
+            var shared = renderer.sharedMaterials;
+            if (shared.Length == 0 || shared[0] == null)
+            {
+                continue;
+            }
+            if (_burstMaterial == null)
+            {
+                _burstMaterial = new Material(shared[0]);
+                _burstMaterial.SetColor(ColorProperty, tinted);
+                _burstMaterial.SetColor(EmissionColorProperty, color * BurstEmission);
+            }
+            var materials = (Material[])shared.Clone();
             for (var i = 0; i < materials.Length; i++)
             {
                 materials[i] = _burstMaterial;

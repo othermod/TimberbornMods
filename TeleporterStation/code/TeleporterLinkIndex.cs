@@ -108,6 +108,12 @@ public abstract class TeleporterLinkIndex
         return _siblings.TryGetValue(coordinates, out var set) && set.Count > 0;
     }
 
+    // true while a live link connects these two anchor cells: DESIGN.md#crossing-detection-and-billing
+    internal bool HasLink(Vector3Int start, Vector3Int end)
+    {
+        return _siblings.TryGetValue(start, out var set) && set.Contains(end);
+    }
+
     // preview-only probe edge so the game's district-merge guard gates the drag: DESIGN.md#ring-pairs
     internal void SetProbeEdge(Vector3Int? start, Vector3Int? end)
     {
@@ -150,8 +156,8 @@ public abstract class TeleporterLinkIndex
         }
     }
 
-    // the tracker bills the system that owns the entry cell
-    internal abstract void BillCrossing(Vector3Int entry);
+    // the tracker bills the system that owns the entry cell and announces the crossing at both ends
+    internal abstract void BillCrossing(Vector3Int entry, Vector3Int exit);
 
     // towers resolve to their system's coordinates for ownership checks
     internal abstract bool CoordsOf(ZiplineTower tower, out Vector3Int coordinates);

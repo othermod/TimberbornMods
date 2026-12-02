@@ -20,6 +20,7 @@ public class RingNetwork : TeleporterLinkIndex, ILoadableSingleton, IPostLoadabl
 
     private readonly TeleporterNetwork _network;
     private readonly EntityService _entityService;
+    private readonly EventBus _eventBus;
     private readonly ZiplineConnectionService _ziplineConnections;
 
     private readonly Dictionary<Vector3Int, RingNode> _rings = new();
@@ -35,19 +36,22 @@ public class RingNetwork : TeleporterLinkIndex, ILoadableSingleton, IPostLoadabl
     internal event Action<Vector3Int> RingStateChanged;
 
     public RingNetwork(TeleporterNetwork network, EntityService entityService,
-        ZiplineConnectionService ziplineConnections, INavMeshService navMeshService,
+        EventBus eventBus, ZiplineConnectionService ziplineConnections,
+        INavMeshService navMeshService,
         NavMeshGroupService navMeshGroupService, IBlockService blockService,
         BresenhamLineDrawer bresenhamLines)
         : base(navMeshService, navMeshGroupService, blockService, bresenhamLines)
     {
         _network = network;
         _entityService = entityService;
+        _eventBus = eventBus;
         _ziplineConnections = ziplineConnections;
     }
 
     public void Load()
     {
         ResolveGroup(GroupLiteral);
+        _eventBus.Register(this);
         _network.ClaimMapRefreshed += OnClaimMapRefreshed;
         Debug.Log($"[TeleporterStation] ring nav mesh group '{GroupName}' = {GroupId}");
     }
@@ -87,37 +91,41 @@ public class RingNetwork : TeleporterLinkIndex, ILoadableSingleton, IPostLoadabl
 
     internal void Unregister(Vector3Int coordinates)
     {
-        if (!_rings.Remove(coordinates, out var removed))
+        if (!_rings.Remove(coordinates, out _))
         {
             return;
         }
         _signatures.Remove(coordinates);
-        RingNode cascade = null;
-        // the survivor can pair again from its panel: DESIGN.md#ring-pairs
-        foreach (var ring in _rings.Values)
-        {
-            if (ring.Partner != removed)
-            {
-                continue;
-            }
-            ring.ClearPartner();
-            // deleting the master takes its remote with it: DESIGN.md#ring-pairs
-            if (!removed.IsRemote)
-            {
-                cascade = ring;
-            }
-        }
-        if (cascade != null)
-        {
-            Debug.Log($"[TeleporterStation] ring master demolished; " +
-                      $"remote {cascade.Coordinates} deleted with it");
-            _entityService.Delete(cascade);
-        }
         RefreshLinks();
         if (_rings.Count == 0)
         {
             _network.SetRingsExist(false);
         }
+    }
+
+    // pair cleanup lives here, not Unregister: a ring deleted before it finishes never exits finished state: DESIGN.md#ring-pairs
+    [OnEvent]
+    public void OnEntityDeleted(EntityDeletedEvent evt)
+    {
+        var ring = evt.Entity.GetComponent<RingNode>();
+        if (ring == null)
+        {
+            return;
+        }
+        var partner = ring.Partner;
+        if (partner == null || !partner)
+        {
+            return;
+        }
+        partner.ClearPartner();
+        // deleting the master takes its remote with it: DESIGN.md#ring-pairs
+        if (!ring.IsRemote)
+        {
+            Debug.Log($"[TeleporterStation] ring master demolished; " +
+                      $"remote {partner.Coordinates} deleted with it");
+            _entityService.Delete(partner);
+        }
+        RefreshLinks();
     }
 
     // charge and pause flips are narrated by SyncSignatures; these are the refresh triggers
@@ -168,7 +176,7 @@ public class RingNetwork : TeleporterLinkIndex, ILoadableSingleton, IPostLoadabl
     }
 
     // the bill is the crossing's exact instant; both plates burst together in the same call: DESIGN.md#travel-every-crossing-is-an-instant-jump
-    internal override void BillCrossing(Vector3Int entry)
+    internal override void BillCrossing(Vector3Int entry, Vector3Int exit)
     {
         var ring = _rings.GetValueOrDefault(entry);
         if (ring == null)
@@ -211,21 +219,22 @@ public class RingNetwork : TeleporterLinkIndex, ILoadableSingleton, IPostLoadabl
     {
         var towerA = _rings.GetValueOrDefault(start)?.GetComponent<ZiplineTower>();
         var towerB = _rings.GetValueOrDefault(end)?.GetComponent<ZiplineTower>();
-        if (towerA == null || towerB == null)
-        {
-            return false;
-        }
-        var a = towerA.CableAnchorPointInt;
-        var b = towerB.CableAnchorPointInt;
         if (add)
         {
+            if (towerA == null || towerB == null)
+            {
+                return false;
+            }
+            var a = towerA.CableAnchorPointInt;
+            var b = towerB.CableAnchorPointInt;
             _navMeshService.AddEdge(NavMeshEdge.CreateGrouped(a, b, GroupId, isRoad: true, EdgeCost));
             _navMeshService.AddEdge(NavMeshEdge.CreateGrouped(b, a, GroupId, isRoad: true, EdgeCost));
             return true;
         }
-        _navMeshService.RemoveEdge(NavMeshEdge.CreateGrouped(a, b, GroupId, isRoad: true, EdgeCost));
-        _navMeshService.RemoveEdge(NavMeshEdge.CreateGrouped(b, a, GroupId, isRoad: true, EdgeCost));
-        if (towerA.IsConnectedTo(towerB))
+        // removal goes by the pair's own coords: a demolished ring is already unfindable, and coords are the anchor cells: DESIGN.md#travel-every-crossing-is-an-instant-jump
+        _navMeshService.RemoveEdge(NavMeshEdge.CreateGrouped(start, end, GroupId, isRoad: true, EdgeCost));
+        _navMeshService.RemoveEdge(NavMeshEdge.CreateGrouped(end, start, GroupId, isRoad: true, EdgeCost));
+        if (towerA != null && towerB != null && towerA.IsConnectedTo(towerB))
         {
             _ziplineConnections.Disconnect(towerA, towerB);
             Debug.Log($"[TeleporterStation] ring zipline {start} -> {end} disconnected");
