@@ -5,10 +5,10 @@ using Timberborn.TemplateInstantiation;
 
 namespace TeleporterStation;
 
-// the ring's extract store, same pool as the station's: DESIGN.md#charges-and-the-charge-store
+// the ring pair's extract store, half a station's: DESIGN.md#charges-and-the-charge-store
 public class RingChargeStoreInitializer : IDedicatedDecoratorInitializer<RingSpec, Inventory>
 {
-    internal const int ChargeCapacity = TeleporterChargeStoreInitializer.ChargeCapacity;
+    internal const int ChargeCapacity = 25;
 
     // persistence key; RingNode resolves the store by this name
     internal const string StoreComponentName = "RingCharges";

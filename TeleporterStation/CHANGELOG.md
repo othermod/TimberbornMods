@@ -6,6 +6,15 @@ what changed: new capabilities, behavior that differs from the previous
 version, and fixes for bugs players could see. Costs are quoted from
 the blueprints and verified at each release.
 
+## 0.6.1
+
+Wormhole Stations hold more Extract than ring pairs.
+
+### Changed
+
+- A Wormhole Station holds 50 Extract now, up from 25, so 2000 crossings
+  per full store. Ring pairs still hold 25.
+
 ## 0.6.0
 
 New models and crossing animations for both stations, plus cleaner
