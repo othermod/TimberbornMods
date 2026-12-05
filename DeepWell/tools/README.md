@@ -48,3 +48,15 @@ makes a captioned figure instead: the picture beside a text panel, in
 the picture's own aspect. The crop of each shipped image is recorded
 next to its raw capture; `--clean` writes the textless copy for
 the page's gallery.
+
+## Small Well
+
+    python3 tools/build_small_model.py
+    python3 tools/make_small_blueprints.py
+
+The first writes `Buildings/Water/SmallWell/SmallWell.<Faction>.Model.timbermesh`
+by scaling the Deep Well generator's output to one third; the second
+writes the six Small Well blueprints, their template collections and the
+recipe, each starting as a copy of the faction's Deep Well blueprint.
+`python3 tools/make_small_icon.py` writes `SmallWellIcon.png`, the Deep
+Well's icon at 75 percent. Run them from the mod root, then deploy.

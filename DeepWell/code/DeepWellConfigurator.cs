@@ -11,7 +11,6 @@ public class DeepWellConfigurator : Configurator
     public override void Configure()
     {
         Bind<DeepWellPump>().AsTransient();
-        MultiBind<IBlockObjectValidator>().To<DeepWellPlacementValidator>().AsSingleton();
         MultiBind<TemplateModule>().ToProvider<TemplateModuleProvider>().AsSingleton();
     }
 
@@ -21,6 +20,7 @@ public class DeepWellConfigurator : Configurator
         {
             var builder = new TemplateModule.Builder();
             builder.AddDecorator<DeepWellSpec, DeepWellPump>();
+        builder.AddDecorator<SmallWellSpec, DeepWellPump>();
             return builder.Build();
         }
     }

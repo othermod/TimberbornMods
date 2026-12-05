@@ -1,7 +1,16 @@
 ID,Text,Comment
 Building.DeepWell.DisplayName,Deep Well,
-Building.DeepWell.Description,Blows a shaft down to the lowest layer of the map and draws drinking water up from it.,
+Building.DeepWell.Description,Draws drinking water up through a shaft in its middle. The closer the shaft comes to the lowest layer of the map, the faster the well pumps.
 Building.DeepWell.FlavorDescription,"""Dig till you hit the bottom. Then stop,"" said Ol' Kazko.",
-Well.Status.ShaftTooShort,The shaft under the well does not reach the lowest layer.,
+Building.SmallWell.DisplayName,Small Well,
+Building.SmallWell.Description,A compact well that pumps at a third of the Deep Well's speed. It pumps slower the higher it stands above the bottom of the map and must stand on natural ground.,
+Building.SmallWell.FlavorDescription,"""A small well for a small thirst,"" said Pina.",
 Well.Placement.ShaftTooShort,The shaft cannot reach the lowest layer here.,
-Well.Placement.GroundCollapses,The terrain here would collapse and destroy the well when it digs.,
+Well.Status.Contaminated,Groundwater is contaminated.,Panel row while the well is stopped
+Well.Panel.ShaftReachesBottom,The shaft reaches the bottom and the well pumps at full speed.,Panel header line when the column is open
+Well.Panel.ShaftStopsOneAboveBottom,The shaft stops 1 tile above the bottom so the well pumps at half speed.,Panel header line
+Well.Panel.ShaftStopsAboveBottom,"The shaft stops {0} tiles above the bottom so the well pumps at a reduced speed.",Panel header line
+Well.Status.ShaftBlocked,A building blocks the shaft. Remove it so the well can pump.,Status with icon while a building stops the shaft
+Well.Panel.LowReachesBottom,The well stands on the bottom and pumps at full speed.,Small Well panel header line
+Well.Panel.LowStopsOneAboveBottom,The well stands 1 tile above the bottom so it pumps at half speed.,Small Well panel header line
+Well.Panel.LowStopsAboveBottom,"The well stands {0} tiles above the bottom so it pumps at a reduced speed.",Small Well panel header line

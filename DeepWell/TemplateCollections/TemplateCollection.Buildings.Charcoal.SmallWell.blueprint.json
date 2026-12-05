@@ -1,0 +1,8 @@
+{
+  "TemplateCollectionSpec": {
+    "CollectionId": "Buildings.Charcoal",
+    "Blueprints": [
+      "Buildings/Water/SmallWell/SmallWell.Charcoal.blueprint"
+    ]
+  }
+}

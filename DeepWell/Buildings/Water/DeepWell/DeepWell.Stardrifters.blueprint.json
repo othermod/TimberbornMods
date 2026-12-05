@@ -4,23 +4,19 @@
     "LoopingSoundName": "WaterPump",
     "BuildingCost": [
       {
-        "Id": "Explosives",
-        "Amount": 1
-      },
-      {
         "Id": "Plank",
+        "Amount": 15
+      },
+      {
+        "Id": "Gear",
+        "Amount": 20
+      },
+      {
+        "Id": "ScrapMetal",
         "Amount": 10
-      },
-      {
-        "Id": "Log",
-        "Amount": 5
-      },
-      {
-        "Id": "Dirt",
-        "Amount": 25
       }
     ],
-    "ScienceCost": 2000,
+    "ScienceCost": 400,
     "PlaceFinished": false,
     "FinishableWithBeaversOnSite": false,
     "DrawRangeBoundsOnIt": false
@@ -284,7 +280,7 @@
   },
   "PlaceableBlockObjectSpec": {
     "ToolGroupId": "Water",
-    "ToolOrder": 52,
+    "ToolOrder": 53,
     "ToolShape": "Square",
     "Layout": "Single",
     "CustomPivot": {

@@ -8,7 +8,10 @@ Import it from a mod's tools with the repo root's tools on the path:
     import plantmesh
 
 Every vertex carries position, normal, tangent, color, uv0 (the atlas
-texel), uv1 (the wind phase and bend), and uv2 (the detail layer).
+texel), uv1 (the wind phase and bend), and uv2 (the detail layer). A
+quad may carry one tint or normal per corner; a node with tilted columns
+registers its rings (node.rings) so the convex guard checks each in its
+own plane.
 python3, stdlib only.
 """
 
@@ -49,39 +52,69 @@ class Node:
         self.uv1 = []
         self.uv2 = []
         self.indices = []
+        self.rings = None      # tilted columns register (tangent, points) for the convex guard
 
     def _face(self, pts, uv, tint, uv2, normal):
         # The game shows faces whose winding cross points outward (verified
         # against the vanilla succulent mesh); honor the authored normal.
-        if _dot(_normal(pts[0], pts[1], pts[2]), normal) < 0:
+        smooth = isinstance(normal[0], (tuple, list))
+        facing = [_sum(normal)] if smooth else [normal]
+        if _dot(_normal(pts[0], pts[1], pts[2]), facing[0]) < 0:
             pts = [pts[0]] + pts[1:][::-1]
             if len(uv) > 2:
                 uv = [uv[0]] + uv[1:][::-1]
+            if len(uv2) > 2 and isinstance(uv2[0], (tuple, list)):
+                uv2 = [uv2[0]] + uv2[1:][::-1]
+            if isinstance(tint[0], (tuple, list)):
+                tint = [tint[0]] + tint[1:][::-1]
+            if smooth:
+                normal = [normal[0]] + normal[1:][::-1]
         base = len(self.pos)
-        tangent = _tangent(pts, normal)
+        tangent = _tangent(pts, facing[0])
         per_vertex = len(uv) > 2
         uvs = uv if per_vertex else [uv] * len(pts)
+        # uv2 is one point per face, or four corners when a face carries art
+        uv2s = uv2 if len(uv2) == len(pts) and isinstance(uv2[0], (tuple, list)) \
+            else [uv2] * len(pts)
         for k, p in enumerate(pts):
             self.pos.append(p)
-            self.nrm.append(normal)
+            self.nrm.append(normal[k] if smooth else normal)
             self.tan.append(tangent)
-            self.col.append((tint[0], tint[1], tint[2], 1.0))
+            c = tint[k] if isinstance(tint[0], (tuple, list)) else tint
+            self.col.append((c[0], c[1], c[2], 1.0))
             self.uv0.append(uvs[k])
             self.uv1.append((WIND_U, max(0.0, p[1]) / 1.35 * WIND_BEND_MAX + 0.0005))
-            self.uv2.append(uv2)
+            self.uv2.append(uv2s[k])
         if len(pts) == 3:
             self.indices += [base, base + 1, base + 2]
         else:
             self.indices += [base, base + 1, base + 2, base, base + 2, base + 3]
 
-    def quad(self, p0, p1, p2, p3, uv, tint, uv2=NULL_UV2, outward=None):
+    def quad(self, p0, p1, p2, p3, uv, tint, uv2=NULL_UV2, outward=None, normals=None):
         n = _normal(p0, p1, p2)
         if outward is not None and _dot(n, outward) < 0:
-            n = (-n[0], -n[1], -n[2])
             p1, p3 = p3, p1
             if len(uv) > 2:
                 uv = [uv[0], uv[3], uv[2], uv[1]]
-        self._face([p0, p1, p2, p3], uv, tint, uv2, n)
+            if len(uv2) > 2 and isinstance(uv2[0], (tuple, list)):
+                uv2 = [uv2[0], uv2[3], uv2[2], uv2[1]]
+            if isinstance(tint[0], (tuple, list)):
+                tint = [tint[0], tint[3], tint[2], tint[1]]
+            if normals is not None:
+                normals = [normals[0], normals[3], normals[2], normals[1]]
+        self._face([p0, p1, p2, p3], uv, tint, uv2, normals if normals is not None else n)
+
+    def tri_n(self, p0, p1, p2, uv, tint, uv2, normals, outward):
+        """A smooth-shaded triangle; normals is one vector per corner."""
+        if _dot(_normal(p0, p1, p2), outward) < 0:
+            p1, p2 = p2, p1
+            uv = [uv[0], uv[2], uv[1]]
+            if isinstance(tint[0], (tuple, list)):
+                tint = [tint[0], tint[2], tint[1]]
+            if len(uv2) > 2 and isinstance(uv2[0], (tuple, list)):
+                uv2 = [uv2[0], uv2[2], uv2[1]]
+            normals = [normals[0], normals[2], normals[1]]
+        self._face([p0, p1, p2], uv, tint, uv2, normals)
 
     def tri(self, p0, p1, p2, uv, tint, uv2=NULL_UV2, outward=None):
         n = _normal(p0, p1, p2)
@@ -109,6 +142,17 @@ def _dot(a, b):
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
+def _sum(vs):
+    """The unit-length sum of a list of vectors."""
+    out = [sum(v[k] for v in vs) for k in range(3)]
+    return _unit(out)
+
+
+def _unit(v):
+    l = math.sqrt(_dot(v, v)) or 1.0
+    return (v[0] / l, v[1] / l, v[2] / l)
+
+
 def _tangent(pts, normal):
     # Unit tangent along the face's first edge, orthogonalized against the
     # normal, w=-1 like the vanilla plants ship.
@@ -119,35 +163,50 @@ def _tangent(pts, normal):
     return (t[0] / l, t[1] / l, t[2] / l, -1.0)
 
 
+def _assert_convex(poly, name, where):
+    seen = set()
+    unique = []
+    for p in poly:
+        if p not in seen:
+            seen.add(p)
+            unique.append(p)
+    if len(unique) < 3:
+        return
+    cx = sum(p[0] for p in unique) / len(unique)
+    cz = sum(p[1] for p in unique) / len(unique)
+    unique.sort(key=lambda p: math.atan2(p[1] - cz, p[0] - cx))
+    sign = 0
+    n = len(unique)
+    for i in range(n):
+        ax, az = unique[i][0] - cx, unique[i][1] - cz
+        bx, bz = unique[(i + 1) % n][0] - cx, unique[(i + 1) % n][1] - cz
+        cross = ax * bz - az * bx
+        if cross:
+            s = 1 if cross > 0 else -1
+            if sign and s != sign:
+                raise AssertionError(f"{name}: concave ring at {where}")
+            sign = s
+
+
 def check_convex(node, name):
-    """Build guard: every horizontal ring turn must keep the same sign, so
-    the cross section stays convex and the game's culling cannot open holes."""
+    """Build guard: every ring turn must keep the same sign, so the cross
+    section stays convex and the game's culling cannot open holes. A node
+    that registers tilted rings (node.rings) is checked ring by ring in
+    each ring's own plane; otherwise rings are taken as level cuts."""
+    if node.rings is not None:
+        for i, (tangent, pts) in enumerate(node.rings):
+            c = _unit(tangent)
+            ref = (0.0, 0.0, 1.0) if abs(c[2]) < 0.9 else (1.0, 0.0, 0.0)
+            e1 = _unit((c[1] * ref[2] - c[2] * ref[1], c[2] * ref[0] - c[0] * ref[2],
+                        c[0] * ref[1] - c[1] * ref[0]))
+            e2 = (c[1] * e1[2] - c[2] * e1[1], c[2] * e1[0] - c[0] * e1[2], c[0] * e1[1] - c[1] * e1[0])
+            _assert_convex([(_dot(p, e1), _dot(p, e2)) for p in pts], name, f"ring {i}")
+        return
     rings = {}
     for p in node.pos:
         rings.setdefault(round(p[1], 4), []).append((p[0], p[2]))
     for y, pts in rings.items():
-        seen = set()
-        poly = []
-        for x, z in pts:
-            if (x, z) not in seen:
-                seen.add((x, z))
-                poly.append((x, z))
-        if len(poly) < 3:
-            continue
-        cx = sum(p[0] for p in poly) / len(poly)
-        cz = sum(p[1] for p in poly) / len(poly)
-        poly.sort(key=lambda p: math.atan2(p[1] - cz, p[0] - cx))
-        sign = 0
-        n = len(poly)
-        for i in range(n):
-            ax, az = poly[i][0] - cx, poly[i][1] - cz
-            bx, bz = poly[(i + 1) % n][0] - cx, poly[(i + 1) % n][1] - cz
-            cross = ax * bz - az * bx
-            if cross:
-                s = 1 if cross > 0 else -1
-                if sign and s != sign:
-                    raise AssertionError(f"{name}: concave ring at y={y}")
-                sign = s
+        _assert_convex(pts, name, f"y={y}")
 
 
 def check_manifold(node, name):

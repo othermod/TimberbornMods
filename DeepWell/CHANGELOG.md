@@ -4,6 +4,17 @@ Player-visible changes per version, written for the Workshop. Internal
 work (docs, tooling, process) stays out. Costs are quoted from the
 blueprints and verified at each release.
 
+## 0.2.0
+
+- Renamed the mod to Groundwater Well.
+- Added the Small Well, a 1x1 well with no shaft. It pumps at a third of the Deep Well's speed, and slower the higher it stands. It stands on natural ground only and takes a platform on top. Costs 10 Logs and 10 Planks. Unlocks at 250 science.
+- The Deep Well no longer digs its own shaft. Dig it with dynamite or a tunnel. The further its shaft ends from the bottom of the map, the slower it pumps.
+- The Deep Well no longer pumps while a building blocks its shaft. It used to pump at a reduced speed.
+- Both wells stop and show an error while the groundwater is contaminated.
+- The panel shows how far a well is from the bottom of the map, and whether it pumps at full speed.
+- The Deep Well now costs 15 Planks, 20 Gears, and 10 Scrap Metal instead of Dirt and Explosives, and unlocks at 400 science instead of 2000.
+- The mouth of each well is dark, so it reads as a hole.
+
 ## 0.1.1
 
 The well builds for four modded factions as well: Emberpelts, Leaf Coats, Charcoal Beavers, and Stardrifters. Leaf Coats has no Explosives, so its well costs Plank, Log, and Dirt only; every other faction's cost is unchanged.

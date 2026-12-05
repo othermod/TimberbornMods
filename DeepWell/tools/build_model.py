@@ -653,9 +653,9 @@ def build_casing(node, f):
     stone = f["stone"]
     faces = lambda corners, angles, radius: uv_cyl(corners, angles, radius, (0.31, 0.52))
     wall(node, 0.0, -1.0, CASING_R_OUT, 16, stone, faces, 0.72, 0.45)
-    wall(node, 0.0, -0.84, CASING_R_IN, 16, stone, faces, 0.40, 0.03, inward=True)
+    wall(node, 0.0, -0.84, CASING_R_IN, 16, stone, faces, 0.02, 0.03, inward=True)
     annulus(node, -1.0, CASING_R_OUT, CASING_R_IN, 16, stone, const(STONE_TEXEL), 0.34, down=True)
-    disc(node, -0.84, CASING_R_IN, 16, stone, const(STONE_TEXEL), 0.03)
+    disc(node, -0.84, CASING_R_IN, 16, stone, const(STONE_TEXEL), 0.02)
 
 
 def build_drum(node, f):
@@ -665,7 +665,8 @@ def build_drum(node, f):
     base = PLINTH_TOP
     wall(node, RIM_BOTTOM, base, DRUM_R_BACK, 16, stone, const(STONE_TEXEL), 0.34, 0.28)
     wall(node, RIM_BOTTOM, base + 0.03, DRUM_R_IN, 16, stone, faces, 0.66, 0.26, inward=True)
-    annulus(node, base + 0.03, DRUM_R_IN, CASING_R_OUT, 16, stone, const(STONE_TEXEL), 0.14)
+    # the plinth in the middle of the drum is black, so the center reads as a hole
+    disc(node, base + 0.03, DRUM_R_IN, 16, stone, const(STONE_TEXEL), 0.02)
     rubble = f["rubble"]
     low, high, hue = f["block_tone"]
     count = f["blocks"]

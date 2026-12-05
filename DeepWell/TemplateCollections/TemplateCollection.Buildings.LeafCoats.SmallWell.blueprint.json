@@ -1,0 +1,8 @@
+{
+  "TemplateCollectionSpec": {
+    "CollectionId": "Buildings.LeafCoats",
+    "Blueprints": [
+      "Buildings/Water/SmallWell/SmallWell.LeafCoats.blueprint"
+    ]
+  }
+}
