@@ -1,12 +1,14 @@
 using System;
 using System.Collections.Generic;
 using Timberborn.BaseComponentSystem;
+using Timberborn.BehaviorSystem;
 using Timberborn.BlockSystem;
 using Timberborn.CharacterModelSystem;
 using Timberborn.CharacterMovementSystem;
 using Timberborn.EnterableSystem;
 using Timberborn.EntitySystem;
 using Timberborn.Navigation;
+using Timberborn.TickSystem;
 using Timberborn.TimbermeshAnimations;
 using Timberborn.WalkingSystem;
 using Timberborn.ZiplineSystem;
@@ -20,6 +22,11 @@ public class TeleporterTransitTracker : BaseComponent, IAwakableComponent,
 {
     // one MaxValue corner sample lands above 1e35; honest clocks stay under session hours: bugs/glide
     private const float PoisonedWalkClock = 1e10f;
+
+    // the held walk's stand-in path: too far to count as arrived, too slow to move: DESIGN.md#crossing-detection-and-billing
+    private const float HoldSpeed = 0.001f;
+
+    private const float HoldLength = 0.3f;
 
     private readonly TeleporterNetwork _network;
 
@@ -44,6 +51,15 @@ public class TeleporterTransitTracker : BaseComponent, IAwakableComponent,
 
     private int _hopIndex;
 
+    // true while a link walk is held at its start, its owner not yet read: DESIGN.md#crossing-detection-and-billing
+    private bool _held;
+
+    private List<PathCorner> _firstSegment;
+
+    private bool _onPlateAtStart;
+
+    private BehaviorManager _behaviorManager;
+
     public TeleporterTransitTracker(TeleporterNetwork network, RingNetwork rings,
         IBlockService blockService, INavigationService navigationService)
     {
@@ -60,6 +76,7 @@ public class TeleporterTransitTracker : BaseComponent, IAwakableComponent,
         _movementAnimator = GetComponent<MovementAnimator>();
         _enterer = GetComponent<Enterer>();
         _characterModel = GetComponent<CharacterModel>();
+        _behaviorManager = GetComponent<BehaviorManager>();
     }
 
     public void InitializeEntity()
@@ -76,6 +93,63 @@ public class TeleporterTransitTracker : BaseComponent, IAwakableComponent,
         {
             _movementAnimator.StopAnimatingMovement();
         }
+        if (!_held)
+        {
+            return;
+        }
+        if (_walker.Stopped())
+        {
+            ForgetHops();
+            return;
+        }
+        // the owner of a walk is knowable only once its deciding tick is over: DESIGN.md#crossing-detection-and-billing
+        var owner = _behaviorManager._runningBehavior?.ComponentName;
+        if (owner == null)
+        {
+            return;
+        }
+        // resolved exactly once per hold, whichever way it goes
+        _held = false;
+        if (owner.Contains("Wander"))
+        {
+            CancelStroll();
+            return;
+        }
+        ResumeHeldWalk();
+    }
+
+    // a stroll is cut off where it stands and fails, so no executor treats it as an arrival: DESIGN.md#crossing-detection-and-billing
+    private void CancelStroll()
+    {
+        _walker.StopNextTick();
+        _walker.CurrentDestinationReachable = false;
+        ForgetHops();
+    }
+
+    private void ResumeHeldWalk()
+    {
+        ReplaceCorners(_walker._pathCorners, _firstSegment);
+        _walker.PathFollower.StartMovingAlongPath(_walker._pathCorners);
+        _walker.RecalculatePathBounds();
+        // no hop for an ended walk: OnMovedAlongPath re-tests this when the beaver reaches the plate
+        if (_onPlateAtStart && _behaviorManager._runningExecutor != null)
+        {
+            _movementAnimator.StopAnimatingMovement();
+            ExecuteHops();
+        }
+        else
+        {
+            // leave the stand-in's animation intact; clearing this flag snaps the model to the real path on the next tick's SetNewPath
+            _movementAnimator._animatedPathFollower._isPositionedBeforeMovement = false;
+        }
+    }
+
+    private void ForgetHops()
+    {
+        _hops.Clear();
+        _hopIndex = 0;
+        _held = false;
+        _firstSegment = null;
     }
 
     // uses NavigationCoordinateSystem (+0.1 y bias) so floating-point floor drift never drops one level below the plate: docs/game-internals.md
@@ -106,6 +180,8 @@ public class TeleporterTransitTracker : BaseComponent, IAwakableComponent,
     {
         _hops.Clear();
         _hopIndex = 0;
+        _held = false;
+        _firstSegment = null;
         var corners = _walker._pathCorners;
         if (corners.Count < 2)
         {
@@ -125,7 +201,6 @@ public class TeleporterTransitTracker : BaseComponent, IAwakableComponent,
             return;
         }
         var firstEntryBase = NavigationCoordinateSystem.GridToWorld(found[0].Entry);
-        var firstSegment = BuildSegment(corners, 0, found[0].Index, null, firstEntryBase);
         for (var h = 0; h < found.Count; h++)
         {
             var item = found[h];
@@ -147,29 +222,29 @@ public class TeleporterTransitTracker : BaseComponent, IAwakableComponent,
                 NextSegment = BuildSegment(corners, segStart, segEnd, exitBase, nextEndBase),
             });
         }
-        // if already standing on the entry plate (and outside any building), execute the hop immediately
-        var activeSegment = firstSegment;
-        var jumpedImmediately = false;
-        while (_hopIndex < _hops.Count
-            && (_enterer == null || !_enterer.IsInside)
-            && _navigationService.InStoppingProximity(_hops[_hopIndex].EntryBase, Transform.position))
+        _firstSegment = BuildSegment(corners, 0, found[0].Index, null, firstEntryBase);
+        _onPlateAtStart = (_enterer == null || !_enterer.IsInside)
+            && _navigationService.InStoppingProximity(_hops[0].EntryBase, Transform.position);
+        // the walk is held where it stands until its owner is known (LateUpdate of this frame): DESIGN.md#crossing-detection-and-billing
+        _held = true;
+        ReplaceCorners(corners, HoldSegment());
+    }
+
+    // two corners: the last sits outside arrival range, and the speed keeps the walker in place: DESIGN.md#crossing-detection-and-billing
+    private List<PathCorner> HoldSegment()
+    {
+        var position = Transform.position;
+        var direction = _firstSegment[^1].Position - position;
+        direction.y = 0f;
+        if (direction.sqrMagnitude < 1e-6f)
         {
-            var hop = _hops[_hopIndex];
-            if (!IsHopLive(hop))
-            {
-                break;
-            }
-            _hopIndex++;
-            BillHop(hop);
-            Transform.position = hop.ExitBase;
-            activeSegment = hop.NextSegment;
-            jumpedImmediately = true;
+            direction = Vector3.right;
         }
-        ReplaceCorners(corners, activeSegment);
-        if (jumpedImmediately)
+        return new List<PathCorner>
         {
-            _movementAnimator.StopAnimatingMovement();
-        }
+            new(position, HoldSpeed, 0),
+            new(position + direction.normalized * HoldLength, HoldSpeed, 0),
+        };
     }
 
     private bool TryResolveHop(PathCorner from, PathCorner to,
@@ -338,6 +413,17 @@ public class TeleporterTransitTracker : BaseComponent, IAwakableComponent,
         {
             return;
         }
+        // an ended walk stops next tick but still moves this tick: nobody is teleported on its behalf: DESIGN.md#crossing-detection-and-billing
+        if (_behaviorManager._runningExecutor == null)
+        {
+            ForgetHops();
+            return;
+        }
+        ExecuteHops();
+    }
+
+    private void ExecuteHops()
+    {
         List<PathCorner> nextSegment = null;
         while (_hopIndex < _hops.Count
             && _navigationService.InStoppingProximity(_hops[_hopIndex].EntryBase, Transform.position))

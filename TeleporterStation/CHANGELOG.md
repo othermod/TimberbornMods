@@ -6,6 +6,25 @@ what changed: new capabilities, behavior that differs from the previous
 version, and fixes for bugs players could see. Costs are quoted from
 the blueprints and verified at each release.
 
+## 0.6.2
+
+Idle beavers no longer use Extract on teleporters.
+
+### Fixed
+
+- Beavers with nothing to do used to stroll through a Wormhole Station or
+  Ring Station next to their homes and beds, burning Extract all night.
+  A stroll now stops before it enters a station and the beaver picks
+  another destination instead.
+- Every other trip is unchanged. Beavers still cross to carry, eat,
+  drink, work, and walk home to sleep.
+
+### Changed
+
+- An idle beaver whose home stands right beside a station now waits in
+  place more often, because most of the places it would stroll to lie
+  across that station.
+
 ## 0.6.1
 
 Wormhole Stations hold more Extract than ring pairs.
