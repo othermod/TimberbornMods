@@ -1,16 +1,14 @@
 ID,Text,Comment
 Building.DeepWell.DisplayName,Deep Well,
-Building.DeepWell.Description,Draws drinking water up through a shaft in its middle. The closer the shaft comes to the lowest layer of the map, the faster the well pumps.
-Building.DeepWell.FlavorDescription,"""Dig till you hit the bottom. Then stop,"" said Ol' Kazko.",
+Building.DeepWell.Description,Draws groundwater up a shaft for beavers to drink. The closer the shaft comes to the bottom of the map, the faster it pumps.
+Building.DeepWell.FlavorDescription,"Well, well, well.",
 Building.SmallWell.DisplayName,Small Well,
-Building.SmallWell.Description,A compact well that pumps at a third of the Deep Well's speed. It pumps slower the higher it stands above the bottom of the map and must stand on natural ground.,
-Building.SmallWell.FlavorDescription,"""A small well for a small thirst,"" said Pina.",
+Building.SmallWell.Description,Draws groundwater for beavers to drink. The closer it stands to the bottom of the map the faster it pumps.,
+Building.SmallWell.FlavorDescription,Just as well,
 Well.Placement.ShaftTooShort,The shaft cannot reach the lowest layer here.,
 Well.Status.Contaminated,Groundwater is contaminated.,Panel row while the well is stopped
 Well.Panel.ShaftReachesBottom,The shaft reaches the bottom and the well pumps at full speed.,Panel header line when the column is open
-Well.Panel.ShaftStopsOneAboveBottom,The shaft stops 1 tile above the bottom so the well pumps at half speed.,Panel header line
 Well.Panel.ShaftStopsAboveBottom,"The shaft stops {0} tiles above the bottom so the well pumps at a reduced speed.",Panel header line
 Well.Status.ShaftBlocked,A building blocks the shaft. Remove it so the well can pump.,Status with icon while a building stops the shaft
 Well.Panel.LowReachesBottom,The well stands on the bottom and pumps at full speed.,Small Well panel header line
-Well.Panel.LowStopsOneAboveBottom,The well stands 1 tile above the bottom so it pumps at half speed.,Small Well panel header line
 Well.Panel.LowStopsAboveBottom,"The well stands {0} tiles above the bottom so it pumps at a reduced speed.",Small Well panel header line

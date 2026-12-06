@@ -32,9 +32,7 @@ public class DeepWellPump : TickableComponent, IAwakableComponent, IPostLoadable
     private const string ShaftBlockedStatusSprite = "BuildingNeedsWater";
     private const string ShaftBlockedStatusLocKey = "Well.Status.ShaftBlocked";
     private const string LowReachesLocKey = "Well.Panel.LowReachesBottom";
-    private const string LowStopsOneLocKey = "Well.Panel.LowStopsOneAboveBottom";
     private const string LowStopsLocKey = "Well.Panel.LowStopsAboveBottom";
-    private const string ShaftStopsOneLocKey = "Well.Panel.ShaftStopsOneAboveBottom";
     private const string ContaminStatusSprite = "BuildingBlockedByContamination";
     private const string ContaminStatusLocKey = "Well.Status.Contaminated";
     // the share of badwater that stops a well, and the gap that restarts it: DESIGN.md#errors
@@ -89,8 +87,8 @@ public class DeepWellPump : TickableComponent, IAwakableComponent, IPostLoadable
     // the scan column in absolute cells, read from the current placement: DESIGN.md#the-depth-rule
     private Vector3Int ShaftCell => ShaftScan.ShaftCell(_blockObject);
 
-    // the rate falls with the tiles between the tap's end and the bottom tile: one tile pumps half, two a third
-    private static float OpenShare(int stop) => 1f / (stop + 2);
+    // the rate falls with the tiles between the tap's end and the bottom tile: DESIGN.md#the-depth-rule
+    private static float OpenShare(int stop) => 8f / (stop + 9);
 
     public DeepWellPump(ILoc loc, IGoodService goodService, ITerrainService terrainService,
         IBlockService blockService, EventBus eventBus,
@@ -295,7 +293,6 @@ public class DeepWellPump : TickableComponent, IAwakableComponent, IPostLoadable
     {
         var tiles = (_shafted ? ScanShaft() : _blockObject.CoordinatesAtBaseZ.z - 1) + 1;
         var key = tiles <= 0 ? (_shafted ? ShaftReachesLocKey : LowReachesLocKey)
-            : tiles == 1 ? (_shafted ? ShaftStopsOneLocKey : LowStopsOneLocKey)
             : (_shafted ? ShaftStopsLocKey : LowStopsLocKey);
         yield return EntityDescription.CreateTextSection(SpecialStrings.RowStarter + _loc.T(key, tiles), 80);
     }

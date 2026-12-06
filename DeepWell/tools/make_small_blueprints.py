@@ -81,7 +81,7 @@ def main():
                                                  "Blueprints": [f"Buildings/Water/SmallWell/{name}.blueprint"]}}
         json.dump(collection, open(templates / f"TemplateCollection.Buildings.{faction}.SmallWell.blueprint.json", "w"), indent=2)
     recipe = json.load(open(ROOT / "Recipes/Recipe.Water.DeepWell.blueprint.json"))
-    recipe["RecipeSpec"].update(Id="Water.SmallWell", CycleDurationInHours=1.0, CyclesCapacity=10)
+    recipe["RecipeSpec"].update(Id="Water.SmallWell", CycleDurationInHours=0.66, CyclesCapacity=10)
     json.dump(recipe, open(ROOT / "Recipes/Recipe.Water.SmallWell.blueprint.json", "w"), indent=2)
     print("wrote 6 blueprints, 6 template collections, 1 recipe")
 

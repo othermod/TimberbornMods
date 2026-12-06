@@ -3,7 +3,7 @@
     "Id": "Water.SmallWell",
     "BackwardCompatibleIds": [],
     "DisplayLocKey": "Good.Water.PluralDisplayName",
-    "CycleDurationInHours": 1.0,
+    "CycleDurationInHours": 0.66,
     "Ingredients": [],
     "Products": [
       {

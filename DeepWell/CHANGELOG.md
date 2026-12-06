@@ -4,6 +4,13 @@ Player-visible changes per version, written for the Workshop. Internal
 work (docs, tooling, process) stays out. Costs are quoted from the
 blueprints and verified at each release.
 
+## 0.2.1
+
+- Both wells lose less speed with depth. One tile above the bottom now pumps at eight ninths speed instead of half, and two tiles above at five sixths instead of a third. A shaft that reaches the bottom still pumps at full speed.
+- The Small Well pumps twice as fast: 1 water per 0.66 hours instead of 1 hour.
+- The well panel uses the same words for every reduced speed.
+- New descriptions and flavor lines for both wells.
+
 ## 0.2.0
 
 - Renamed the mod to Groundwater Well.
@@ -11,7 +18,7 @@ blueprints and verified at each release.
 - The Deep Well no longer digs its own shaft. Dig it with dynamite or a tunnel. The further its shaft ends from the bottom of the map, the slower it pumps.
 - The Deep Well no longer pumps while a building blocks its shaft. It used to pump at a reduced speed.
 - Both wells stop and show an error while the groundwater is contaminated.
-- The panel shows how far a well is from the bottom of the map, and whether it pumps at full speed.
+- The panel shows how far a well is from the bottom of the map, and at what speed, whether full or reduced.
 - The Deep Well now costs 15 Planks, 20 Gears, and 10 Scrap Metal instead of Dirt and Explosives, and unlocks at 400 science instead of 2000.
 - The mouth of each well is dark, so it reads as a hole.
 
