@@ -5,11 +5,11 @@ Run from the mod root:
 
     python3 tools/build_model.py [--out DIR]
 
-Plain Python, no Blender: every face is authored in centered local coordinates
-(x right, y up, z flow axis: -z inlet, +z outlet), shifted to game tile
-coordinates (0..1) on serialization, and encoded through the shared
-../tools/timbermesh.py codec with position, normal, tangent, vertex color,
-and uv0 properties.
+Plain Python, no Blender: the recipe sits on the shared ../tools/modelkit.py,
+every face is authored in centered local coordinates (x right, y up, z flow
+axis: -z inlet, +z outlet), shifted to game tile coordinates (0..1) on
+serialization, and encoded through ../tools/timbermesh.py with position,
+normal, tangent, vertex color, and uv0 properties.
 
 Architecture:
 - Rear 1x1x1 (game z 0.0..1.0): strictly flush watertight dam bulkhead with
@@ -28,24 +28,18 @@ Architecture:
 
 import argparse
 import hashlib
-import json
 import math
-import os
 import random
 import sys
-import zipfile
 import zlib
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 MOD_ROOT = TOOLS.parent
 sys.path.insert(0, str(MOD_ROOT.parent / "tools"))
+import modelkit as mk  # noqa: E402
 import timbermesh as tm  # noqa: E402
 
-GAME_DATA = Path(os.environ.get(
-    "GAME_DATA",
-    Path.home() / ".local/share/Steam/steamapps/common/Timberborn/Timberborn_Data",
-))
 OUT_DEFAULT = MOD_ROOT / "Buildings" / "Power" / "CompactPowerTurbine"
 SEED = 20261203
 OFFSET = (0.5, 0.0, 0.5)
@@ -187,51 +181,13 @@ FACTIONS = {
 
 # ---------------------------------------------------------------- vectors
 
-def add(a, b):
-    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
-
-
-def sub(a, b):
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def mul(a, k):
-    return (a[0] * k, a[1] * k, a[2] * k)
-
-
-def had(a, b):
-    return (a[0] * b[0], a[1] * b[1], a[2] * b[2])
-
-
-def dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def cross(a, b):
-    return (
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    )
-
-
-def unit(a):
-    length = math.sqrt(dot(a, a))
-    return mul(a, 1.0 / length) if length > 1e-12 else (0.0, 0.0, 0.0)
-
-
-def lerp(a, b, t):
-    return a + (b - a) * t
-
-
-def lerp3(a, b, t):
-    return (lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t))
-
-
-X, Y, Z = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
-UP, DOWN = Y, (0.0, -1.0, 0.0)
+X, Y, Z, UP, DOWN = mk.X, mk.Y, mk.Z, mk.UP, mk.DOWN
 RIGHT, LEFT = X, (-1.0, 0.0, 0.0)
 FWD, BACK = Z, (0.0, 0.0, -1.0)
+add, sub, mul, had, dot, cross, unit, lerp, lerp3 = (
+    mk.add, mk.sub, mk.mul, mk.had, mk.dot, mk.cross, mk.unit, mk.lerp, mk.lerp3
+)
+uv_fit = mk.uv_fit
 
 
 def polar_xy(r, a, z=0.0, cy=BORE_CY):
@@ -244,104 +200,8 @@ def square_ray_xy(half_s, a, z=0.0, cy=BORE_CY):
     return (ca * scale, cy + sa * scale, z)
 
 
-def basis(d):
-    seed = Y if abs(d[1]) < 0.9 else X
-    e1 = unit(cross(seed, d))
-    return e1, unit(cross(d, e1))
-
-
-def polygon_normal(points):
-    total = (0.0, 0.0, 0.0)
-    for i, p in enumerate(points):
-        q = points[(i + 1) % len(points)]
-        total = add(total, (
-            (p[1] - q[1]) * (p[2] + q[2]),
-            (p[2] - q[2]) * (p[0] + q[0]),
-            (p[0] - q[0]) * (p[1] + q[1]),
-        ))
-    return unit(total)
-
-
-def triangulate(points, normal):
-    e1, e2 = basis(normal)
-    flat = [(dot(p, e1), dot(p, e2)) for p in points]
-    area = sum(
-        flat[i][0] * flat[(i + 1) % len(flat)][1]
-        - flat[(i + 1) % len(flat)][0] * flat[i][1]
-        for i in range(len(flat))
-    )
-    order = list(range(len(flat)))
-    if area < 0:
-        order.reverse()
-
-    def turn(o, a, b):
-        return ((flat[a][0] - flat[o][0]) * (flat[b][1] - flat[o][1])
-                - (flat[a][1] - flat[o][1]) * (flat[b][0] - flat[o][0]))
-
-    def inside(p, a, b, c):
-        return turn(a, b, p) >= -1e-12 and turn(b, c, p) >= -1e-12 and turn(c, a, p) >= -1e-12
-
-    tris = []
-    while len(order) > 3:
-        ear = None
-        for k in range(len(order)):
-            o, a, b = order[k - 1], order[k], order[(k + 1) % len(order)]
-            if turn(o, a, b) <= 1e-12:
-                continue
-            others = [order[j] for j in range(len(order))
-                      if j not in (k - 1, k, (k + 1) % len(order))]
-            if not any(inside(p, o, a, b) for p in others):
-                ear = k
-                break
-        if ear is None:
-            break
-        tris.append((order[ear - 1], order[ear], order[(ear + 1) % len(order)]))
-        del order[ear]
-    for k in range(1, len(order) - 1):
-        tris.append((order[0], order[k], order[k + 1]))
-    return tris
-
-
-def compute_tangent(points, uvs, normal):
-    dp1, dp2 = sub(points[1], points[0]), sub(points[2], points[0])
-    du1 = (uvs[1][0] - uvs[0][0], uvs[1][1] - uvs[0][1])
-    du2 = (uvs[2][0] - uvs[0][0], uvs[2][1] - uvs[0][1])
-    det = du1[0] * du2[1] - du2[0] * du1[1]
-    if abs(det) > 1e-14:
-        t = sub(mul(dp1, du2[1] / det), mul(dp2, du1[1] / det))
-        b = sub(mul(dp2, du1[0] / det), mul(dp1, du2[0] / det))
-        t = sub(t, mul(normal, dot(normal, t)))
-        if dot(t, t) > 1e-14:
-            t = unit(t)
-            return t, (1.0 if dot(cross(normal, t), b) >= 0.0 else -1.0)
-    return unit(cross(normal, X if abs(normal[0]) < 0.9 else Z)), 1.0
-
-
-def uv_fit(corners, rect, axis_u, axis_v):
-    pu = [dot(c, axis_u) for c in corners]
-    pv = [dot(c, axis_v) for c in corners]
-    lo_u, lo_v = min(pu), min(pv)
-    su = (max(pu) - lo_u) or 1.0
-    sv = (max(pv) - lo_v) or 1.0
-    return [
-        (rect[0] + (p - lo_u) / su * (rect[2] - rect[0]),
-         rect[1] + (q - lo_v) / sv * (rect[3] - rect[1]))
-        for p, q in zip(pu, pv)
-    ]
-
-
 def stone_window(node, corners, axes=(X, Y), scale=TEXEL, zones=STONE_ZONES):
-    low = [min(dot(c, a) for c in corners) for a in axes]
-    spans = [max(dot(c, a) for c in corners) - l for a, l in zip(axes, low)]
-    s = min(scale, 0.96 / max(max(spans), 1e-6))
-    rooms = [z for z in zones if spans[0] * s <= z[2] - z[0] and spans[1] * s <= z[3] - z[1]]
-    zone = rooms[node.rng.randrange(len(rooms))] if rooms else STONE_ALL
-    origin = [node.rng.uniform(zone[k], zone[k + 2] - span * s) for k, span in enumerate(spans)]
-    return lambda cs: [
-        (origin[0] + (dot(c, axes[0]) - low[0]) * s,
-         origin[1] + (dot(c, axes[1]) - low[1]) * s)
-        for c in cs
-    ]
+    return mk.stone_window(node, corners, axes, scale, zones, STONE_ALL)
 
 
 def wood_uv(corners, tile, axis_across, axis_along):
@@ -368,48 +228,8 @@ def mottle(rng, lo_hi_swing):
 
 # ---------------------------------------------------------------- mesh node
 
-class Node:
-    """Flat-shaded mesh node carrying position, normal, tangent, vertex color, and uv0."""
-
-    def __init__(self, name, rng, parent=-1, position=(0.0, 0.0, 0.0),
-                 rotation=(0.0, 0.0, 0.0, 1.0), scale=(1.0, 1.0, 1.0)):
-        self.name = name
-        self.rng = rng
-        self.parent = parent
-        self.position = position
-        self.rotation = rotation
-        self.scale = scale
-        self.tint = (1.0, 1.0, 1.0)
-        self.parts = {}
-        self.animation = None
-
-    def face(self, corners, material, uv, tone=1.0, out=UP):
-        pts = [tuple(float(c) for c in p) for p in corners]
-        count = len(pts)
-        uvs = [uv] * count if isinstance(uv, tuple) else list(uv)
-        tones = [tone] * count if isinstance(tone, (int, float, tuple)) else list(tone)
-        if len(uvs) != count or len(tones) != count:
-            raise ValueError(f"{self.name}: {count} corners, {len(uvs)} uvs, {len(tones)} tones")
-        normal = polygon_normal(pts)
-        if dot(normal, normal) < 1e-12:
-            return
-        if dot(normal, out) < 0.0:
-            pts.reverse()
-            uvs.reverse()
-            tones.reverse()
-            normal = mul(normal, -1.0)
-        verts, indices = self.parts.setdefault(material, [[], []])
-        base = len(verts)
-        tan = compute_tangent(pts, uvs, normal)
-        for p, u, t in zip(pts, uvs, tones):
-            rgb = had(self.tint, t) if isinstance(t, tuple) else mul(self.tint, float(t))
-            verts.append((p, normal, u, rgb, tan))
-        for tri in triangulate(pts, normal):
-            a, b, c = pts[tri[0]], pts[tri[1]], pts[tri[2]]
-            if dot(cross(sub(b, a), sub(c, a)), normal) < 0.0:
-                indices += [base + tri[0], base + tri[2], base + tri[1]]
-            else:
-                indices += [base + tri[0], base + tri[1], base + tri[2]]
+class Node(mk.Node):
+    """A modelkit Node with the turbine's shaded, face-skipped box helper."""
 
     def box(self, x0, x1, y0, y1, z0, z1, material, uv_fn, shade=1.0, skip=()):
         faces = (
@@ -1449,44 +1269,8 @@ def rotor_spin_animation(position):
 
 # ---------------------------------------------------------------- serialization
 
-def prop(dim, values):
-    return {"type": 4, "dim": dim, "data": values}
-
-
-def rounded(values, digits=5):
-    return [round(v, digits) for v in values]
-
-
 def serialize(nodes, name):
-    encoded_nodes = []
-    for idx, node in enumerate(nodes):
-        out = tm.empty_node(node.name, node.parent)
-        out["pos"], out["rot"], out["scl"] = node.position, node.rotation, node.scale
-        shift = OFFSET if idx == 0 else (0.0, 0.0, 0.0)
-        position, normal, tan, color, uv = [], [], [], [], []
-        for material, (verts, indices) in node.parts.items():
-            base = len(position) // 3
-            for p, n, u, rgb, (tg, w) in verts:
-                position += rounded(add(p, shift))
-                normal += rounded(n)
-                tan += rounded(tg) + [w]
-                color += rounded([max(0.0, min(2.0, c)) for c in rgb], 4) + [1.0]
-                uv += rounded(u)
-            out["meshes"].append({"material": material, "indices": [base + i for i in indices]})
-        out["vc"] = len(position) // 3
-        if position:
-            out["props"] = {
-                "position": prop(3, position),
-                "normal": prop(3, normal),
-                "tangent": prop(4, tan),
-                "color": prop(4, color),
-                "uv0": prop(2, uv),
-            }
-        else:
-            out["props"] = {"position": prop(3, []), "normal": prop(3, []), "tangent": prop(4, [])}
-        out["anims"] = node.animation or []
-        encoded_nodes.append(out)
-    return zlib.compress(tm.encode_model({"version": 1, "name": name, "nodes": encoded_nodes}), 6)
+    return mk.serialize(nodes, name, OFFSET)
 
 
 def build_turbine(faction):
@@ -1508,18 +1292,7 @@ def build_turbine(faction):
 
 # ---------------------------------------------------------------- validation
 
-def material_whitelist(faction):
-    path = GAME_DATA / "StreamingAssets" / "Modding" / "Blueprints.zip"
-    if not path.exists():
-        return None
-    names = set()
-    with zipfile.ZipFile(path) as archive:
-        for collection in ("Common", faction):
-            entry = f"MaterialCollections/MaterialCollection.{collection}.blueprint.json"
-            data = json.loads(archive.read(entry))
-            for mat in data["MaterialCollectionSpec"]["Materials"]:
-                names.add(mat.split("/")[-1])
-    return names
+material_whitelist = mk.material_whitelist
 
 
 def validate(blob, name, faction):

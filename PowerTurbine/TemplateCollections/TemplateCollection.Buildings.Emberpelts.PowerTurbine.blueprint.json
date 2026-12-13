@@ -1,0 +1,8 @@
+{
+  "TemplateCollectionSpec": {
+    "CollectionId": "Buildings.Emberpelts",
+    "Blueprints": [
+      "Buildings/Power/CompactPowerTurbine/CompactPowerTurbine.Emberpelts.blueprint"
+    ]
+  }
+}

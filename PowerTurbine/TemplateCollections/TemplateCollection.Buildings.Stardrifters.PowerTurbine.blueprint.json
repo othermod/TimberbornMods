@@ -1,0 +1,8 @@
+{
+  "TemplateCollectionSpec": {
+    "CollectionId": "Buildings.Stardrifters",
+    "Blueprints": [
+      "Buildings/Power/CompactPowerTurbine/CompactPowerTurbine.Stardrifters.blueprint"
+    ]
+  }
+}
