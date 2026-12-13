@@ -44,6 +44,7 @@ def blueprint(faction, look):
     b["BuildingSpec"]["ScienceCost"] = SCIENCE
     b["TemplateSpec"]["TemplateName"] = f"SmallWell.{faction}"
     b["ManufactorySpec"]["ProductionRecipeIds"] = ["Water.SmallWell"]
+    b["TransformSlotInitializerSpec"]["Slots"][0]["Animation"] = "Sitting"
     blocks = b["BlockObjectSpec"]
     blocks["Size"] = {"X": 1, "Y": 1, "Z": 1}
     # top and corners unoccupied, as the Teleporter Station's block is, so a platform can be built on top

@@ -58,5 +58,6 @@ The first writes `Buildings/Water/SmallWell/SmallWell.<Faction>.Model.timbermesh
 by scaling the Deep Well generator's output to one third; the second
 writes the six Small Well blueprints, their template collections and the
 recipe, each starting as a copy of the faction's Deep Well blueprint.
+The Small Well keeps the sitting pose where the Deep Well works.
 `python3 tools/make_small_icon.py` writes `SmallWellIcon.png`, the Deep
 Well's icon at 75 percent. Run them from the mod root, then deploy.

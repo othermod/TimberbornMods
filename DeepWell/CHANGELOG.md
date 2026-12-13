@@ -4,6 +4,12 @@ Player-visible changes per version, written for the Workshop. Internal
 work (docs, tooling, process) stays out. Costs are quoted from the
 blueprints and verified at each release.
 
+## 0.2.2
+
+- Added a wooden ladder to the front of the Deep Well.
+- The Deep Well worker now stands on the rim facing the well with the working animation instead of sitting in front of it.
+- Fixed the Deep Well's in-game description being cut off before the end of the sentence.
+
 ## 0.2.1
 
 - Both wells lose less speed with depth. One tile above the bottom now pumps at eight ninths speed instead of half, and two tiles above at five sixths instead of a third. A shaft that reaches the bottom still pumps at full speed.

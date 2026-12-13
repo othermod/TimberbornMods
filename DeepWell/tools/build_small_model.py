@@ -7,8 +7,8 @@ Run from the mod root:
 
 The Small Well is the Deep Well's model at exactly one third: every vertex,
 node position and animation frame of tools/build_model.py's output is divided
-by three, so nothing about the look is redrawn. The one difference is the
-casing node, which the Small Well drops because it has no shaft.
+by three, so nothing about the look is redrawn. It drops the casing node and
+the ladder, and keeps its sitting slot at the front edge facing outward.
 """
 
 import argparse
@@ -23,19 +23,22 @@ import build_model as bm  # noqa: E402
 
 SCALE = 1.0 / 3.0
 OFFSET = (0.5, 0.0, 0.5)   # the Deep Well's (1.5, 0, 1.5), scaled
-SLOT_Z = 0.0               # the working spot at the tile's front edge, forward of the scaled 0.12
+SLOT_Z = 0.0               # the sitting spot at the tile's front edge, forward of the scaled 0.12
+SLOT_Y = bm.PLINTH_TOP * SCALE   # the sitting spot on the ground, at the Deep Well's plinth height scaled
+SLOT_ROT = (0.0, 1.0, 0.0, 0.0)  # facing outward
 NODES = ("#Slot#Entrance", "#BucketAnimated", "#RopeAnimated")
 
 
 def build(faction):
     """The Deep Well's nodes, scaled, without the casing."""
-    nodes, f = bm.build(faction)
+    nodes, f = bm.build(faction, ladder=False)   # the Small Well has no ladder
     scaled = nodes[:4]
     for node in scaled:
         node.name = node.name.replace("DeepWell.", "SmallWell.", 1)
         node.position = tuple(c * SCALE for c in node.position)
         if node.name == "#Slot#Entrance":
-            node.position = (node.position[0], node.position[1], SLOT_Z)
+            node.position = (node.position[0], SLOT_Y, SLOT_Z)
+            node.rotation = SLOT_ROT
         node.parts = {material: [[(tuple(c * SCALE for c in p), n, u, col, tg) for p, n, u, col, tg in verts], indices]
                       for material, (verts, indices) in node.parts.items()}
     animate(scaled[2], scaled[3])
@@ -55,12 +58,8 @@ def animate(bucket, rope):
 
 
 def serialize(nodes, f):
-    """The Deep Well's serializer, shifting the root onto the one-cell footprint."""
-    saved, bm.OFFSET = bm.OFFSET, OFFSET
-    try:
-        return bm.serialize(nodes, f)
-    finally:
-        bm.OFFSET = saved
+    """The shared serializer, shifting the root onto the one-cell footprint."""
+    return bm.mk.serialize(nodes, nodes[0].name, OFFSET, {f["stone"]: f["stone_tint"]})
 
 
 def colliders():
@@ -98,7 +97,7 @@ def main():
         first = serialize(*build(faction))
         assert first == serialize(*build(faction)), "the build is not reproducible"
         path = args.out / f"SmallWell.{faction}.Model.timbermesh"
-        path.write_bytes(zlib.compress(first, 6))
+        path.write_bytes(first)
         total, bounds = validate(path, faction)
         digest = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
         print(f"  {path.name}: {total} tris, sha256 {digest}, bounds x {bounds[0]:.2f}..{bounds[3]:.2f} "

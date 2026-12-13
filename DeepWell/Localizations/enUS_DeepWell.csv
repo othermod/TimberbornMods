@@ -1,6 +1,6 @@
 ID,Text,Comment
 Building.DeepWell.DisplayName,Deep Well,
-Building.DeepWell.Description,Draws groundwater up a shaft for beavers to drink. The closer the shaft comes to the bottom of the map, the faster it pumps.
+Building.DeepWell.Description,"Draws groundwater up a shaft for beavers to drink. The closer the shaft comes to the bottom of the map, the faster it pumps.",
 Building.DeepWell.FlavorDescription,"Well, well, well.",
 Building.SmallWell.DisplayName,Small Well,
 Building.SmallWell.Description,Draws groundwater for beavers to drink. The closer it stands to the bottom of the map the faster it pumps.,

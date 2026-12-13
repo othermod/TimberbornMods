@@ -61,7 +61,7 @@
     "Slots": [
       {
         "SlotKeyword": "Entrance",
-        "Animation": "Sitting",
+        "Animation": "Working",
         "Inanimate": false,
         "RandomizeYRotation": false,
         "WaterSlot": false
