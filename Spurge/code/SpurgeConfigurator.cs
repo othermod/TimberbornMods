@@ -11,6 +11,7 @@ public class SpurgeConfigurator : Configurator
     public override void Configure()
     {
         Bind<SpurgeGrowthBooster>().AsTransient();
+        Bind<SpurgeSapVisual>().AsTransient();
         Bind<SpurgeFragment>().AsSingleton();
         MultiBind<TemplateModule>().ToProvider<TemplateModuleProvider>().AsSingleton();
         MultiBind<EntityPanelModule>().ToProvider<EntityPanelModuleProvider>().AsSingleton();
@@ -23,6 +24,7 @@ public class SpurgeConfigurator : Configurator
         {
             var builder = new TemplateModule.Builder();
             builder.AddDecorator<SpurgeSpec, SpurgeGrowthBooster>();
+            builder.AddDecorator<SpurgeSpec, SpurgeSapVisual>();
             return builder.Build();
         }
     }
